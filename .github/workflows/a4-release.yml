@@ -197,6 +197,7 @@ jobs:
           cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ matrix.rust_target }}"
           mkdir -p "$RUNNER_TEMP/cli-resource-monitor"
           cp "native/resource-monitor/target/${{ matrix.rust_target }}/release/t3-resource-monitor" "$RUNNER_TEMP/cli-resource-monitor/"
+          T3CODE_TELEMETRY_CHANNEL=dev node apps/server/scripts/cli.ts build-exe --verbose
           node scripts/build-cli-archive.ts \
             --platform linux \
             --arch "${{ matrix.arch }}" \
