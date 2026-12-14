@@ -7,6 +7,8 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { FetchHttpClient, HttpBody, HttpClient, HttpClientResponse } from "effect/http";
@@ -221,8 +223,10 @@ export function antigravitySessionMode(
 }
 
 // Only calls that name T3's server: before agy 1.5.8 "Running <tool>" names no server, so another
-// MCP server's tool of the same name would pass.
-const ANTIGRAVITY_T3_MCP_TITLE = /^Run mcp_t3-code_(?<tool>[A-Za-z0-9_]+)\??$/;
+// MCP server's tool of the same name would pass. Shared agy daemons suffix colliding servers `_<8hex>`.
+const ANTIGRAVITY_T3_MCP_TITLE =
+  /^Run mcp_t3-code(?:[-_][0-9a-f]{8,16})?_(?<tool>[A-Za-z0-9_]+)\??$/;
+const ANTIGRAVITY_T3_MCP_SERVER = /^t3-code(?:[-_][0-9a-f]{8,16})?$/i;
 
 // call_mcp_tool is the one call whose rawInput names a server and tool; in every other call
 // rawInput is the tool's own arguments.
@@ -249,7 +253,8 @@ function isAntigravityT3McpRequest(request: EffectAcpSchema.RequestPermissionReq
   const proxiedTool = ANTIGRAVITY_PROXIED_MCP_TITLE.exec(title)?.groups?.tool;
   if (proxiedTool !== undefined) {
     return (
-      rawInput?.ServerName === "t3-code" &&
+      typeof rawInput?.ServerName === "string" &&
+      ANTIGRAVITY_T3_MCP_SERVER.test(rawInput.ServerName) &&
       rawInput.ToolName === proxiedTool &&
       isAntigravityT3McpTool(proxiedTool, unknownRecord(rawInput.Arguments))
     );
@@ -707,13 +712,23 @@ const terminalProfileMcpStatuses = new Set([
   "MCP_SERVER_STATUS_DISABLED_BY_ADMIN",
 ]);
 
+const PROFILE_MCP_SETTLE_TIMEOUT_MS = 10_000;
+
 // agy registers profile MCP tools asynchronously. The language server in this process knows
 // which servers have settled; the shared schema cache belongs to the whole profile.
 export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravityProfileMcpServers")(
-  function* (profileDirectory: string, logFile: string) {
+  function* (profileDirectory: string, logFile: string, spawnedAt?: number) {
     const fs = yield* FileSystem.FileSystem;
     const names = yield* readAntigravityProfileMcpNames(profileDirectory);
     if (names.length === 0) return;
+
+    let remainingMs = PROFILE_MCP_SETTLE_TIMEOUT_MS;
+    if (spawnedAt !== undefined) {
+      const now = yield* Clock.currentTimeMillis;
+      const elapsedMs = now >= spawnedAt ? now - spawnedAt : 0;
+      remainingMs = PROFILE_MCP_SETTLE_TIMEOUT_MS - elapsedMs;
+      if (remainingMs <= 0) return;
+    }
 
     const log = yield* fs.readFileString(logFile).pipe(Effect.option);
     if (Option.isNone(log)) return;
@@ -745,7 +760,7 @@ export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravity
     );
     yield* settled.pipe(
       Effect.repeat({ schedule: Schedule.spaced("250 millis"), while: (ready) => !ready }),
-      Effect.timeoutOption("10 seconds"),
+      Effect.timeoutOption(Duration.millis(remainingMs)),
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
       Effect.provideService(HttpClient.TracerPropagationEnabled, false),
       Effect.provide(FetchHttpClient.layer),

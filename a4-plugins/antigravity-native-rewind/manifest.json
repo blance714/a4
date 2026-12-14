@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "id": "antigravity-native-rewind",
+  "name": "Antigravity Native Rewind",
+  "version": "0.2.0",
+  "description": "Truncates Antigravity conversation SQLite trajectory and brain artifacts in-place for lossless rollback without summary replay.",
+  "entry": "./index.mjs",
+  "capabilities": {
+    "provider.rewind.byTimestamp": "^1.0"
+  },
+  "permissions": {
+    "fs": [
+      {
+        "scope": "providerSessions:antigravity",
+        "access": "write"
+      }
+    ],
+    "network": [],
+    "subprocess": [],
+    "secrets": []
+  }
+}

@@ -7,6 +7,10 @@
       "types": "./src/server/AcpSessionRuntime.ts",
       "import": "./src/server/AcpSessionRuntime.ts"
     },
+    "./server/AcpSharedProcess": {
+      "types": "./src/server/AcpSharedProcess.ts",
+      "import": "./src/server/AcpSharedProcess.ts"
+    },
     "./server/adapter": {
       "types": "./src/server/adapter.ts",
       "import": "./src/server/adapter.ts"

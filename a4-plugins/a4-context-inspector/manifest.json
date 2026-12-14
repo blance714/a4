@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "id": "a4-context-inspector",
+  "name": "A4 Context Inspector",
+  "version": "0.2.0",
+  "description": "Sandboxed LLM context X-Ray panel: inspects KV-cache hit rates, prefix mutations, duplicate prompt injections, and tool exposure modes across Antigravity, Claude, and Codex sessions.",
+  "author": "A4 Official",
+  "entry": "./index.mjs",
+  "capabilities": {
+    "ui.panel": "^1.0",
+    "orchestration.thread.read": "^1.0"
+  },
+  "panels": [
+    {
+      "id": "context",
+      "title": "Context",
+      "icon": "layers",
+      "shortcut": "X",
+      "commandTitle": "Inspect thread context",
+      "searchTerms": ["context", "token", "cache", "kv", "prompt", "llm", "xray", "inspector"],
+      "uiEntry": "./ui.mjs"
+    }
+  ],
+  "permissions": {
+    "fs": [
+      { "scope": "providerSessions:antigravity", "access": "read" },
+      { "scope": "providerSessions:claude", "access": "read" },
+      { "scope": "providerSessions:codex", "access": "read" }
+    ],
+    "network": [],
+    "subprocess": [],
+    "secrets": []
+  }
+}

@@ -7,6 +7,10 @@
       "types": "./src/client.ts",
       "import": "./src/client.ts"
     },
+    "./multiplex": {
+      "types": "./src/multiplex.ts",
+      "import": "./src/multiplex.ts"
+    },
     "./agent": {
       "types": "./src/agent.ts",
       "import": "./src/agent.ts"

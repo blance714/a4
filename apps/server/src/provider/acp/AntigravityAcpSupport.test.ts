@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ChildProcessSpawner } from "effect/process";
 import { describe, expect, it } from "@effect/vitest";
 import { ANTIGRAVITY_DEFAULT_MODEL, type ChatAttachment } from "@t3tools/contracts";
+import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
@@ -21,6 +22,7 @@ import {
   buildAntigravityPrompt,
   makeAntigravityAcpRuntime,
   readAntigravityProfileMcpNames,
+  waitForAntigravityProfileMcpServers,
 } from "./AntigravityAcpSupport.ts";
 
 const modelConfig = {
@@ -147,11 +149,22 @@ describe("Antigravity Auto", () => {
       });
       for (const t3Call of [
         request("Run mcp_t3-code_t3_thread_list?"),
+        request("Run mcp_t3-code_cdd29961_t3_thread_list?"),
         request("Run mcp_t3-code_tool_search?"),
         request("Run mcp_t3-code_tool_call?", { name: "preview_status", arguments: {} }),
+        request("Run mcp_t3-code_cdd29961_tool_call?", { name: "preview_status", arguments: {} }),
         request("MCP Tool delegate_task", { ServerName: "t3-code", ToolName: "delegate_task" }),
+        request("MCP Tool delegate_task", {
+          ServerName: "t3-code_cdd29961",
+          ToolName: "delegate_task",
+        }),
         request("MCP Tool tool_call", {
           ServerName: "t3-code",
+          ToolName: "tool_call",
+          Arguments: { name: "preview_status", arguments: {} },
+        }),
+        request("MCP Tool tool_call", {
+          ServerName: "t3-code_cdd29961",
           ToolName: "tool_call",
           Arguments: { name: "preview_status", arguments: {} },
         }),
@@ -604,5 +617,35 @@ describe("readAntigravityProfileMcpNames", () => {
           ["t3-code", "other"],
         ]);
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "returns immediately without polling when a prewarmed daemon already passed the cap",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fs.makeTempDirectoryScoped();
+        const configDir = path.join(profile, "config");
+        yield* fs.makeDirectory(configDir, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(configDir, "mcp_config.json"),
+          JSON.stringify({ mcpServers: { tldraw: { command: "x" } } }),
+        );
+        const logFile = path.join(profile, "acp-server.log");
+        const spawnedAt = 100_000;
+        yield* TestClock.setTime(spawnedAt + 10_000);
+        let logReads = 0;
+        yield* waitForAntigravityProfileMcpServers(profile, logFile, spawnedAt).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readFileString: (target, encoding) => {
+              if (target === logFile) logReads += 1;
+              return fs.readFileString(target, encoding);
+            },
+          }),
+        );
+        expect(logReads).toBe(0);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

@@ -1,0 +1,17 @@
+{
+  "name": "@a4/sdk",
+  "version": "2.1.0",
+  "description": "Capability-versioned SDK for A4 runtime and harness plugins",
+  "license": "MIT",
+  "files": [
+    "index.mjs",
+    "index.d.ts"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  }
+}
