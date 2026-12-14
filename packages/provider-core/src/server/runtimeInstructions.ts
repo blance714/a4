@@ -15,6 +15,10 @@ Link each PR you create, take over, or push to: link_pull_request, or link_pull_
 If available, call link_issue for each issue you take on or file, even via CLI; skip issues you only read.
 </pull_request_linking>`;
 
+const SUBAGENT_PULL_REQUEST_LINKING_INSTRUCTIONS = `<pull_request_linking>
+Link any PR you create or push via link_pull_request (never watch_pull_request). After PR work, end with: PR <full URL>, head <SHA>, checks and reviews <state>.
+</pull_request_linking>`;
+
 /** Omit model and effort when the harness manages them dynamically. */
 export function buildRuntimeInstructions(runtime: {
   readonly harness: string;
@@ -24,6 +28,7 @@ export function buildRuntimeInstructions(runtime: {
   readonly reasoningEffort?: string | undefined;
   /** False when the session's system prompt already carries the linking instructions. */
   readonly pullRequestLinking?: boolean;
+  readonly subagent?: boolean;
   /** Adds the folder list of a multi-folder thread. */
   readonly runtimePolicy?: Pick<ProviderAdapterRuntimePolicy, "cwd" | "workspace"> | undefined;
 }): string {
@@ -36,14 +41,17 @@ export function buildRuntimeInstructions(runtime: {
   const modelInfo = model && model !== "auto" && model !== "default" ? `, as ${modelLabel}` : "";
   const effortInfo = effort ? ` with ${effort} reasoning effort` : "";
   const runtimeInfo = `<runtime_info>In case you're asked: you are running in T3 Code through the ${harness} harness${modelInfo}${effortInfo}. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>`;
-  const feedbackLine = AGENT_FEEDBACK_INSTRUCTIONS[runtime.agentFeedback ?? "off"];
+  const feedbackLine =
+    runtime.subagent === true ? "" : AGENT_FEEDBACK_INSTRUCTIONS[runtime.agentFeedback ?? "off"];
   const feedback = feedbackLine ? `\n${feedbackLine}` : "";
   const workspace =
     runtime.runtimePolicy === undefined ? "" : buildWorkspaceInstructions(runtime.runtimePolicy);
+  const prLinking =
+    runtime.subagent === true
+      ? SUBAGENT_PULL_REQUEST_LINKING_INSTRUCTIONS
+      : PULL_REQUEST_LINKING_INSTRUCTIONS;
   const linked =
-    runtime.pullRequestLinking === false
-      ? runtimeInfo
-      : `${runtimeInfo}\n\n${PULL_REQUEST_LINKING_INSTRUCTIONS}`;
+    runtime.pullRequestLinking === false ? runtimeInfo : `${runtimeInfo}\n\n${prLinking}`;
   return [linked + feedback, ...(workspace === "" ? [] : [workspace])].join("\n\n");
 }
 

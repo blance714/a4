@@ -979,6 +979,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
     readonly deviceToolsAvailable?: boolean;
     readonly homeWidgetsAvailable?: boolean;
     readonly subscriptionSharing?: boolean;
+    readonly subagent?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
     /** Set only for a model that offers Cyber Access; custom models never do. */
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
@@ -1024,6 +1025,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapter.buildCodexTurnS
               device: input.deviceToolsAvailable ?? false,
               nativeSubagents: input.subscriptionSharing !== true,
               homeWidgets: input.homeWidgetsAvailable === true,
+              subagent: input.subagent === true,
             },
           )
         : undefined;
@@ -9077,6 +9079,9 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 (flags) => flags.homeWidgets,
               ),
               subscriptionSharing: adapterOptions.resolveRuntime !== undefined,
+              subagent:
+                mcpSession?.subagent === true ||
+                turnInput.appThread.lineage.relationshipToParent === "subagent",
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });

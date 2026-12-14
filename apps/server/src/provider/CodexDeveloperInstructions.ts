@@ -6,6 +6,7 @@ import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   t3CodeOrchestrationSections,
+  t3CodeSubagentInstructions,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 
 /** Codex silently truncates additionalContext values over 1,000 tokens, counted as UTF-8 bytes / 4. */
@@ -16,6 +17,7 @@ export interface T3CodeToolAvailability {
   readonly device: boolean;
   readonly nativeSubagents?: boolean;
   readonly homeWidgets?: boolean;
+  readonly subagent?: boolean;
 }
 
 const normalizeAvailability = (
@@ -45,6 +47,21 @@ export function buildCodexAdditionalContext(
   toolsAvailable: boolean | T3CodeToolAvailability = true,
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
   const availability = normalizeAvailability(toolsAvailable);
+  if (availability.subagent === true) {
+    return {
+      t3_code_subagent: {
+        kind: "application",
+        value: t3CodeSubagentInstructions({
+          hasBrowserTools: availability.browser,
+          hasDeviceTools: availability.device,
+        }),
+      },
+      t3_code_runtime: {
+        kind: "application",
+        value: buildRuntimeInstructions({ harness: "Codex", ...runtime, subagent: true }),
+      },
+    };
+  }
   const tools = toolInstructions(availability);
   // Split values to fit per-entry caps; number keys because Codex emits them in key order.
   return {

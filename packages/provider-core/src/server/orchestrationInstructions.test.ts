@@ -173,4 +173,49 @@ describe("T3 device instructions", () => {
     const prose = "Why does <t3_code_instructions> show up in chat?";
     assert.equal(stripT3PromptInstructions(prose), prose);
   });
+
+  it("strips top-level orchestration manuals from subagents across ACP and prompt/system helpers", () => {
+    const subagentState = {
+      interactionMode: "default",
+      hasT3Mcp: true,
+      hasDeviceTools: true,
+      hasBrowserTools: true,
+      toolExposure: "deferred-proxy",
+      subagent: true,
+    } as const;
+    const acpSubagent = t3AcpPromptWithInstructions({
+      prompt: "Inspect lines 1-60.",
+      state: subagentState,
+    });
+    assert.include(acpSubagent, "## T3 Code subagent");
+    assert.include(acpSubagent, "device_open");
+    assert.include(acpSubagent, "tool_call({ name, arguments })");
+    assert.notInclude(acpSubagent, "## T3 Code orchestration");
+    assert.notInclude(acpSubagent, "orchestrator_capabilities");
+    assert.equal(
+      t3AcpPromptWithInstructions({
+        prompt: "Follow up.",
+        state: subagentState,
+        previousState: subagentState,
+      }),
+      "Follow up.",
+    );
+
+    const sysSubagent = t3OrchestrationSystemPrompt(true, true, false, true);
+    assert.include(sysSubagent ?? "", "## T3 Code subagent");
+    assert.notInclude(sysSubagent ?? "", "orchestrator_capabilities");
+
+    const promptSubagent = t3OrchestrationPrompt({
+      prompt: "Inspect lines 1-60.",
+      hasT3Mcp: true,
+      hasDeviceTools: false,
+      hasBrowserTools: true,
+      subagent: true,
+      orchestrationDelivered: false,
+      deviceInstructionsDelivered: false,
+      browserInstructionsDelivered: false,
+    });
+    assert.include(promptSubagent, "## T3 Code subagent");
+    assert.notInclude(promptSubagent, "orchestrator_capabilities");
+  });
 });

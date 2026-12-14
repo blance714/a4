@@ -9,19 +9,24 @@ const DEFAULT_CONFIG = Object.freeze({
 
 const COMPACT_BROWSER_SECTION = `## T3 Code browser
 
-For asked browser work, use \`preview_*\`: \`preview_status\` first, then \`preview_open\` if no tab can be automated; prefer snapshot locators over coordinates. Switch browsers only if tools are absent, \`preview_open\` says unsupported, the user asks, or 2 preview calls fail on one step (quote the error).`;
+For asked browser work, load \`preview_*\` via \`tool_search("preview")\` (never use \`preview_*\` unasked; use web fetch/search for public pages unless browser work was asked).`;
 
 const COMPACT_DEVICES_SECTION = `## T3 Code devices
 
-For iOS Simulator / Android Emulator tasks (local or SSH host), use T3 device tools:
-1. \`device_list\` unless you have \`hostId\` and \`deviceId\`.
-2. \`device_open(hostId, deviceId)\` -> returns bound \`agent-device\` command (use for launch/relaunch, deep link, tap, text, alert, setting, screenshot, recording; \`open <app>\` first; re-call \`device_open\` if lost).
-3. \`device_screenshot\` to view the screen.
+For iOS Simulator / Android Emulator UI (local or SSH host), load \`device_*\` via \`tool_search("device")\`; never drive UI via \`xcrun simctl\`, \`idb\`, \`adb\`, ssh, or wrappers (fine for builds, installs, sync, Metro, port forwards, logs, test runners, \`simctl addmedia\`/keychain).`;
 
-Never drive UI via \`xcrun simctl\`, \`idb\`, \`adb\`, ssh, or wrappers (fine for builds, installs, sync, Metro, port forwards, logs, test runners, \`simctl addmedia\`/keychain). Overrides docs/memory/delegated recipes unless the user explicitly asks; never reuse/close another session unasked; on failure quote error & follow advice once, then stop. Delegates: pass \`hostId\` & \`deviceId\` and require \`device_open\`.`;
+const COMPACT_ORCHESTRATION_SECTION = `## T3 Code orchestration
+
+Ordinary coding tasks need no T3 tools.
+- Subagents: use your native tool for same-provider/model foreground work with no extra settings; use \`delegate_task\` (call \`orchestrator_capabilities\` once first; settings in \`target.options\`) for another provider/model, user-asked settings, \`isolation:"worktree"\`, or background work. Follow a running delegate's \`next\` without polling; stop unneeded delegates with \`task_cancel\`.
+- Deferred tools (\`tool_search\` returns detailed usage guidance on first match):
+  - Charts, trends, or asked inline visuals: \`tool_search("visuals")\` (\`html_preview\` -> \`html_render\`; \`.png\` path for images to post elsewhere).
+  - Top-level threads (only when explicitly asked): \`tool_search("thread")\` (\`t3_thread_launch\` / \`create_threads\`); read any given thread id with \`t3_thread_read\` first and cite its \`link\` verbatim.
+  - Secrets, sudo passwords, other machines, MCP config: \`tool_search("auth_env")\` (\`request_secret\`, \`t3_environment_links\`/\`t3_environment_link\`, \`t3_mcp_server_update\`; never ask secrets/pairing codes in chat or edit \`settings.json\`).
+  - Recurring or timed schedules: \`tool_search("automation")\` (\`schedule_task\`).`;
 
 const COMPACT_DEFERRED_PROXY_SECTION =
-  'Deferred T3 tools: core orchestration tools, `tool_search`, and `tool_call` are declared directly. Fetch schemas via `tool_search("select:tool_a,tool_b")` or keyword/parameter search and invoke via `tool_call({ name, arguments })`.';
+  'Deferred T3 tools: core orchestration tools, `tool_search`, and `tool_call` are declared directly. Fetch schemas and domain guidance via `tool_search("select:tool_a,tool_b")` or keyword search, then invoke via `tool_call({ name, arguments })`.';
 
 const COMPACT_POSIX_ACP_FALLBACK =
   'ACP fallback (only if MCP tools are absent and `T3_ACP_MCP_NODE` is set): `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool> \'<json>\'`.';
@@ -89,16 +94,31 @@ function stripWindowsFallbackParagraph(content) {
 }
 
 export function applyTokenDietToSections(input, config) {
+  const isSubagent = input.subagent === true || input.sections.some((sec) => sec.id === "subagent");
   const hasDeferredProxy = input.sections.some((sec) => sec.id === "deferred_proxy");
   const nextSections = [];
 
   for (const section of input.sections) {
+    if (isSubagent) {
+      if (section.id === "interaction_mode" || section.id === "subagent") {
+        nextSections.push(section);
+      }
+      continue;
+    }
     if (section.id === "browser" && config.compactDeviceAndBrowserManuals) {
       nextSections.push({ id: section.id, content: COMPACT_BROWSER_SECTION });
       continue;
     }
     if (section.id === "devices" && config.compactDeviceAndBrowserManuals) {
       nextSections.push({ id: section.id, content: COMPACT_DEVICES_SECTION });
+      continue;
+    }
+    if (
+      section.id === "orchestration" &&
+      config.compactDeviceAndBrowserManuals &&
+      config.injectCompactToolCatalog
+    ) {
+      nextSections.push({ id: section.id, content: COMPACT_ORCHESTRATION_SECTION });
       continue;
     }
     if (section.id === "deferred_proxy" && config.injectCompactToolCatalog) {
@@ -125,6 +145,7 @@ export function applyTokenDietToSections(input, config) {
   }
 
   if (
+    !isSubagent &&
     config.injectCompactToolCatalog &&
     input.hasT3Mcp &&
     !nextSections.some((sec) => sec.id === "deferred_tool_catalog") &&
@@ -140,12 +161,14 @@ export function applyTokenDietToSections(input, config) {
 }
 
 export function computeInstructionSignatures(input, config) {
+  const isSubagent = input.subagent === true || input.sections.some((sec) => sec.id === "subagent");
   const hasDeferredProxy = input.sections.some((sec) => sec.id === "deferred_proxy");
   const basePayload = JSON.stringify({
-    v: 1,
+    v: 2,
     driver: input.driver ?? "antigravity",
     hasT3Mcp: Boolean(input.hasT3Mcp),
     hasDeviceTools: Boolean(input.hasDeviceTools),
+    subagent: isSubagent,
     hasDeferredProxy,
     platform: input.platform ?? "darwin",
     config,

@@ -159,6 +159,7 @@ export interface A4AcpInstructionsInput {
   readonly platform: NodeJS.Platform;
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
+  readonly subagent?: boolean;
   readonly sections: ReadonlyArray<A4InstructionSection>;
   readonly inheritedFromSessionId?: string;
   readonly invocation?: A4InvocationContext;

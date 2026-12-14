@@ -159,6 +159,7 @@ export function buildA4AntigravityFlavorHooks(input: {
                   platform: HostProcess.Platform.defaultValue(),
                   hasT3Mcp: args.hasT3Mcp,
                   hasDeviceTools: args.hasDeviceTools,
+                  ...(args.subagent === true ? { subagent: true } : {}),
                   sections: args.sections,
                   ...(args.inheritedFromSessionId === undefined
                     ? {}

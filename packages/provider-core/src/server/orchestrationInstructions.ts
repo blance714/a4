@@ -105,12 +105,39 @@ const T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Plan
 
 Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
 
+interface T3SubagentInstructionOptions {
+  readonly hasBrowserTools?: boolean | undefined;
+  readonly hasDeviceTools?: boolean | undefined;
+  readonly toolExposure?: McpToolExposureMode | undefined;
+  readonly claudeToolSearch?: boolean | undefined;
+}
+
+export function t3CodeSubagentInstructions(options: T3SubagentInstructionOptions = {}): string {
+  const loadNote = options.claudeToolSearch
+    ? "If your task needs a T3 MCP tool, load it via `ToolSearch`."
+    : options.toolExposure === "deferred-proxy"
+      ? "If your task needs a T3 tool, call `tool_search` for its schema and `tool_call({ name, arguments })` to run it."
+      : "If your task needs an unlisted T3 tool, load it via `tool_search`.";
+  const lines = [
+    "- Complete the assigned task yourself; start no subagents unless your task explicitly asks.",
+    ...(options.hasBrowserTools ? ["- Use `preview_*` only when browser work was asked."] : []),
+    ...(options.hasDeviceTools
+      ? [
+          "- For iOS Simulator / Android Emulator UI, use `device_open` and its bound `agent-device` command; never drive UI via `xcrun simctl`, `idb`, `adb`, ssh, or wrappers.",
+        ]
+      : []),
+    `- ${loadNote}`,
+  ];
+  return `## T3 Code subagent\n\n${lines.join("\n")}`;
+}
+
 export interface T3AcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly hasBrowserTools: boolean;
   readonly toolExposure?: McpToolExposureMode | undefined;
+  readonly subagent?: boolean | undefined;
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
@@ -126,7 +153,8 @@ export function t3AcpPromptWithInstructions(input: {
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
-    input.previousState.toolExposure === input.state.toolExposure
+    input.previousState.toolExposure === input.state.toolExposure &&
+    (input.previousState.subagent ?? false) === (input.state.subagent ?? false)
   ) {
     return input.prompt;
   }
@@ -135,15 +163,23 @@ export function t3AcpPromptWithInstructions(input: {
       ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS
       : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
     ...(input.state.hasT3Mcp
-      ? [
-          ...(input.state.hasBrowserTools ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
-          ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
-          ...(input.state.toolExposure === "deferred-proxy"
-            ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
-            : []),
-          T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
-        ]
+      ? input.state.subagent === true
+        ? [
+            t3CodeSubagentInstructions({
+              hasBrowserTools: input.state.hasBrowserTools,
+              hasDeviceTools: input.state.hasDeviceTools,
+              toolExposure: input.state.toolExposure,
+            }),
+          ]
+        : [
+            ...(input.state.hasBrowserTools ? [T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
+            ...(input.state.hasDeviceTools ? [T3_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
+            T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+            ...(input.state.toolExposure === "deferred-proxy"
+              ? [T3_CODE_ACP_DEFERRED_PROXY_INSTRUCTIONS]
+              : []),
+            T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
+          ]
       : []),
   ];
   return `<t3_code_instructions>\n${instructions.join("\n\n")}\n</t3_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
@@ -183,6 +219,7 @@ export function t3OrchestrationPrompt(input: {
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly hasBrowserTools: boolean;
+  readonly subagent?: boolean;
   readonly orchestrationDelivered: boolean;
   readonly deviceInstructionsDelivered: boolean;
   readonly browserInstructionsDelivered: boolean;
@@ -191,6 +228,24 @@ export function t3OrchestrationPrompt(input: {
   readonly providerInstructionsDelivered?: boolean;
 }): string {
   if (!input.hasT3Mcp) return input.prompt;
+  if (input.subagent === true) {
+    const needsSubagentBlock =
+      !input.orchestrationDelivered ||
+      (input.hasBrowserTools && !input.browserInstructionsDelivered) ||
+      (input.hasDeviceTools && !input.deviceInstructionsDelivered);
+    const subagentParts = [
+      needsSubagentBlock
+        ? t3CodeSubagentInstructions({
+            hasBrowserTools: input.hasBrowserTools,
+            hasDeviceTools: input.hasDeviceTools,
+          })
+        : undefined,
+      input.providerInstructionsDelivered === true ? undefined : input.providerInstructions,
+    ].flatMap((part) => (part === undefined ? [] : [part.trim()]));
+    return subagentParts.length === 0
+      ? input.prompt
+      : prependT3OrchestrationInstructions(input.prompt, subagentParts.join("\n\n"));
+  }
   const instructions = [
     ...(input.orchestrationDelivered
       ? [
@@ -213,6 +268,10 @@ export function t3OrchestrationSystemPrompt(
   hasT3Mcp: boolean,
   hasDeviceTools: boolean,
   hasBrowserTools: boolean,
+  subagent = false,
 ): string | undefined {
-  return hasT3Mcp ? orchestrationInstructions(hasDeviceTools, hasBrowserTools) : undefined;
+  if (!hasT3Mcp) return undefined;
+  return subagent
+    ? t3CodeSubagentInstructions({ hasDeviceTools, hasBrowserTools })
+    : orchestrationInstructions(hasDeviceTools, hasBrowserTools);
 }

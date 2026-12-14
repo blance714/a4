@@ -154,6 +154,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         config: {
           environmentId,
           threadId: scope.thread.threadId,
+          ...(scope.thread.subagent ? { subagent: true } : {}),
           providerSessionId,
           providerInstanceId: scope.thread.providerInstanceId,
           endpoint,
