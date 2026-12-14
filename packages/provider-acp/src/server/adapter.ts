@@ -936,6 +936,7 @@ export interface AcpAdapterV2Flavor {
     readonly interactionMode: ProviderInteractionMode;
     readonly hasT3Mcp: boolean;
     readonly hasDeviceTools: boolean;
+    readonly subagent?: boolean | undefined;
     readonly toolExposure?: McpProviderSession.McpToolExposureMode | undefined;
     readonly afterCompaction?: boolean | undefined;
     readonly sections: ReadonlyArray<AcpInstructionSection>;
@@ -11930,12 +11931,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
           const toolExposure = mcpToolExposureMode(flavor.deferMcpTools);
+          const isSubagent =
+            mcpSession?.subagent === true ||
+            turnInput.appThread.lineage.relationshipToParent === "subagent";
           const instructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             hasBrowserTools: mcpSession?.capabilities?.has("preview") === true,
             ...(toolExposure === undefined ? {} : { toolExposure }),
+            ...(isSubagent ? { subagent: true } : {}),
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
@@ -11981,6 +11986,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             harness: flavor.runtimeHarness ?? driver,
             model: turnInput.modelSelection.model,
             runtimePolicy: turnInput.runtimePolicy,
+            subagent: isSubagent,
             pullRequestLinking:
               sessionSetup === null ||
               flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true,
@@ -12015,7 +12021,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               effectivePreviousState.hasT3Mcp === instructionState.hasT3Mcp &&
               effectivePreviousState.hasBrowserTools === instructionState.hasBrowserTools &&
               effectivePreviousState.hasDeviceTools === instructionState.hasDeviceTools &&
-              effectivePreviousState.toolExposure === instructionState.toolExposure;
+              effectivePreviousState.toolExposure === instructionState.toolExposure &&
+              (effectivePreviousState.subagent ?? false) === (instructionState.subagent ?? false);
             const needsInstructions = !isSlash && !instructionsUnchanged;
             if (!needsInstructions && (isSlash || !needsRuntimeInstructions)) {
               text = messageText;
@@ -12034,6 +12041,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 interactionMode: instructionState.interactionMode,
                 hasT3Mcp: instructionState.hasT3Mcp,
                 hasDeviceTools: instructionState.hasDeviceTools,
+                ...(instructionState.subagent === true ? { subagent: true } : {}),
                 ...(instructionState.toolExposure === undefined
                   ? {}
                   : { toolExposure: instructionState.toolExposure }),

@@ -61,6 +61,21 @@ export interface SearchableTool {
   readonly isEnabled?: () => boolean;
 }
 
+const DOMAIN_TOOL_GUIDANCE: Readonly<Partial<Record<DeferredToolCatalogFamily, string>>> = {
+  preview:
+    "Browser (`preview_*`): call `preview_status` first, then `preview_open` only if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if `preview_open` says unsupported, the user asks, or 2 preview calls fail on one step (quote the error). Close any tab you opened before replying unless the user asked for it or uses it.",
+  device:
+    "Devices (`device_*`): 1) `device_list` unless you have `hostId` and `deviceId`; 2) `device_open(hostId, deviceId)` -> run its returned bound `agent-device` command for every app launch/relaunch, deep link, tap, text entry, alert, setting, screenshot, and recording (`open <app>` first; re-call `device_open` if lost); 3) `device_screenshot` to view. Never drive UI via `xcrun simctl`, `idb`, `adb`, ssh, or wrappers (fine for builds, installs, sync, Metro, port forwards, logs, test runners, `simctl addmedia`/keychain). On rejected/stale selectors retry another bound approach; after 2 ineffective inputs report and move on. On other failures quote the error and follow its advice once without reusing/closing another session unasked; when delegating device work pass `hostId` & `deviceId` and require `device_open`.",
+  visuals:
+    "Visuals (`html_preview` / `html_render`): pass an HTML file path or inline HTML to `html_preview` first, then `html_render` with its `contentHeight` (do not announce or restate the rendered page; never start a server). Leave `html`, `body`, and the outer element with no background color, outer border, or side padding; never use `vh` or `height:100%`; use `:root` theme CSS variables (`--foreground`, `--card`, `--border`, `--secondary`, `--chart-1..6`, `--radius`, `--font-sans`, `--font-mono`). For an image to post or send elsewhere, output a `.png` file path instead of `html_render`.",
+  thread:
+    "Threads (`t3_thread_*` / `create_threads`): launch new top-level threads only when the user explicitly asks ('subagent', 'delegate', and 'parallel' never mean one). For a worktree thread set `workspaceStrategy`: honor a requested base; independent work uses default `remote/branch` with `startFromOrigin:true` (or local default if no remote); unpublished commits or dependent work use local base; omitting `workspaceStrategy` targets project root, not your worktree. Read any given thread id with `t3_thread_read` first; settle threads with `t3_thread_organize`; mention threads by their `link` verbatim.",
+  auth_env:
+    "Secrets & environments: call `request_secret` for any login, token, PIN, pairing code, or sudo password only the user can give (never ask in chat; for `sudo -n <cmd>`, use `delivery:'file'` and run `sudo -S -p '' <cmd> < \"$file\"`). Use `t3_environment_links` to list other machines (pass `environmentId` to act there; `t3_thread_handoff` moves this thread; `t3_environment_link` with a `hint` pairs an unlinked machine; never ask pairing codes in chat). Use `t3_mcp_server_update` to add or edit T3 MCP servers, never `settings.json`.",
+  automation:
+    "Scheduled tasks (`schedule_task`): pass `schedule` as a structured object (`{type:'interval',everyMs}`, `{type:'fixed_time',timeOfDay,weekdays?}`, `{type:'once',runAt}`, or `{type:'webhook'}`). When asked only to schedule, call `schedule_task` without executing its prompt now, and report the returned next run time or `webhookUrl`.",
+};
+
 export class McpToolExposure extends Context.Service<
   McpToolExposure,
   {
@@ -70,6 +85,11 @@ export class McpToolExposure extends Context.Service<
       query: string,
       options?: { readonly mode?: McpToolExposureMode | undefined },
     ) => Effect.Effect<ReadonlyArray<ListedTool>>;
+    /** Returns domain usage manuals once per session for matched deferred tool families. */
+    readonly takeGuidance: (
+      providerSessionId: string,
+      matchedTools: ReadonlyArray<Pick<ListedTool, "name">>,
+    ) => string | undefined;
     readonly isListed: (
       providerSessionId: string,
       tool: string,
@@ -362,7 +382,10 @@ export function searchTools(
   const queryTerms = Array.from(new Set(queryTokenList));
   if (queryTerms.length === 0 && exactNames.size === 0) return [];
 
-  const nameStats = buildFieldStats(enabledTools.map((tool) => tokenizeText(tool.name)));
+  const families = enabledTools.map((tool) => classifyDeferredToolFamily(tool.name));
+  const nameStats = buildFieldStats(
+    enabledTools.map((tool, index) => tokenizeText(`${tool.name} ${families[index]}`)),
+  );
   const descStats = buildFieldStats(enabledTools.map((tool) => tokenizeText(tool.description)));
   const schemaStats = buildFieldStats(
     enabledTools.map((tool) => tokenizeText(flattenInputSchema(tool.inputSchema).join(" "))),
@@ -372,11 +395,12 @@ export function searchTools(
   return enabledTools
     .map((tool, index) => {
       const exactBoost = exactNames.has(tool.name.toLowerCase()) ? EXACT_NAME_BOOST : 0;
+      const familyBoost = exactNames.has(families[index] ?? "") ? EXACT_NAME_BOOST / 2 : 0;
       const bm25Score =
         BM25_NAME_WEIGHT * scoreFieldBm25(nameStats, index, queryTerms, corpusSize) +
         BM25_DESC_WEIGHT * scoreFieldBm25(descStats, index, queryTerms, corpusSize) +
         BM25_SCHEMA_WEIGHT * scoreFieldBm25(schemaStats, index, queryTerms, corpusSize);
-      return { tool, score: exactBoost + bm25Score };
+      return { tool, score: exactBoost + familyBoost + bm25Score };
     })
     .filter((match) => match.score > 0)
     .toSorted((a, b) => b.score - a.score)
@@ -495,6 +519,7 @@ export const make = (
   announceListChanged: () => Effect.Effect<void>,
 ) => {
   const loaded = new Map<string, Set<string>>();
+  const deliveredGuidance = new Map<string, Set<DeferredToolCatalogFamily>>();
   const load = (providerSessionId: string, names: ReadonlyArray<string>) => {
     const listed = loaded.get(providerSessionId) ?? new Set<string>();
     loaded.delete(providerSessionId);
@@ -504,6 +529,30 @@ export const make = (
       if (loaded.size <= MAX_SESSIONS) break;
       loaded.delete(oldest);
     }
+  };
+  const takeGuidance = (
+    providerSessionId: string,
+    matchedTools: ReadonlyArray<Pick<ListedTool, "name">>,
+  ): string | undefined => {
+    if (matchedTools.length === 0) return undefined;
+    const seen = deliveredGuidance.get(providerSessionId) ?? new Set<DeferredToolCatalogFamily>();
+    deliveredGuidance.delete(providerSessionId);
+    deliveredGuidance.set(providerSessionId, seen);
+    for (const oldest of deliveredGuidance.keys()) {
+      if (deliveredGuidance.size <= MAX_SESSIONS) break;
+      deliveredGuidance.delete(oldest);
+    }
+    const blocks: Array<string> = [];
+    for (const family of CATALOG_FAMILY_ORDER) {
+      if (seen.has(family)) continue;
+      const manual = DOMAIN_TOOL_GUIDANCE[family];
+      if (manual === undefined) continue;
+      if (matchedTools.some((tool) => classifyDeferredToolFamily(tool.name) === family)) {
+        seen.add(family);
+        blocks.push(manual);
+      }
+    }
+    return blocks.length === 0 ? undefined : blocks.join("\n\n");
   };
   return McpToolExposure.of({
     search: Effect.fn("McpToolExposure.search")(function* (providerSessionId, query, options) {
@@ -544,6 +593,7 @@ export const make = (
       }
       return found.map(({ name, description }) => ({ name, description }));
     }),
+    takeGuidance,
     isListed: (providerSessionId, tool, mode = "deferred") =>
       mode === "deferred-proxy"
         ? PROXY_DIRECT_TOOLS.has(tool)

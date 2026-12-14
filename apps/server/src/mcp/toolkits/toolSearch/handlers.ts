@@ -14,10 +14,13 @@ export const layer = McpToolAccess.toLayer(ToolSearchToolkit, {
         ),
       );
       const exposure = yield* McpToolExposure.McpToolExposure;
+      const tools = yield* exposure.search(scope.thread.providerSessionId, query, {
+        mode: scope.toolExposure,
+      });
+      const guidance = exposure.takeGuidance(scope.thread.providerSessionId, tools);
       return {
-        tools: yield* exposure.search(scope.thread.providerSessionId, query, {
-          mode: scope.toolExposure,
-        }),
+        tools,
+        ...(guidance === undefined ? {} : { guidance }),
       };
     }),
   ),

@@ -327,6 +327,28 @@ describe("McpToolExposure", () => {
         ]);
         assert.equal(listChangedCount, 1);
         assert.isTrue(exposure.isListed("sess-2", "preview_open", "deferred"));
+
+        const firstGuidance = exposure.takeGuidance("sess-1", proxySelected);
+        assert.isDefined(firstGuidance);
+        assert.include(firstGuidance ?? "", "Devices (`device_*`)");
+        assert.include(firstGuidance ?? "", "Visuals (`html_preview` / `html_render`)");
+        assert.isUndefined(exposure.takeGuidance("sess-1", proxySelected));
+        assert.isDefined(exposure.takeGuidance("sess-other", proxySelected));
+
+        const visualsByFamily = yield* exposure.search("sess-family", "visuals", {
+          mode: "deferred-proxy",
+        });
+        assert.include(
+          visualsByFamily.map((t) => t.name),
+          "html_render",
+        );
+        const authByFamily = yield* exposure.search("sess-family", "auth_env", {
+          mode: "deferred-proxy",
+        });
+        assert.include(
+          authByFamily.map((t) => t.name),
+          "request_secret",
+        );
       }),
   );
 });

@@ -1027,6 +1027,41 @@ describe("A4 Phase 3 Token Diet & BM25 Disclosure Benchmarks", () => {
                 }),
               );
               assert.deepEqual(inheritedSections.sections, []);
+
+              const subagentState: T3AcpInstructionState = {
+                interactionMode: "default",
+                hasT3Mcp: true,
+                hasBrowserTools: true,
+                hasDeviceTools: true,
+                toolExposure: "deferred-proxy",
+                subagent: true,
+              };
+              assert.equal(
+                formatAcpPromptWithInstructionSections(
+                  "ping",
+                  buildAcpInstructionSections(subagentState),
+                ),
+                t3AcpPromptWithInstructions({ prompt: "ping", state: subagentState }),
+              );
+              const subagentTransformed = yield* Effect.promise(() =>
+                runtime.manager!.runTransformAcpInstructions({
+                  driver: "antigravity",
+                  interactionMode: "default",
+                  platform: HostProcess.Platform.defaultValue(),
+                  hasT3Mcp: true,
+                  hasDeviceTools: true,
+                  subagent: true,
+                  invocation: { threadId: "subagent-diet-session" },
+                  sections: buildAcpInstructionSections(subagentState),
+                }),
+              );
+              const subagentPrompt = formatAcpPromptWithInstructionSections(
+                "Read lines 1-60",
+                subagentTransformed.sections,
+              );
+              assert.include(subagentPrompt, "## T3 Code subagent");
+              assert.notInclude(subagentPrompt, "<t3_deferred_tool_catalog>");
+              assert.notInclude(subagentPrompt, "## T3 Code orchestration");
             } finally {
               yield* Effect.promise(() => runtime.dispose?.() ?? Promise.resolve());
               yield* Effect.promise(() => staged.cleanup());
