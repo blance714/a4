@@ -20,6 +20,7 @@ const ToolSearchTool = Tool.make(McpToolExposure.TOOL_SEARCH, {
       }),
     ),
     notice: Schema.optional(Schema.String),
+    guidance: Schema.optional(Schema.String),
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",

@@ -7,6 +7,7 @@ import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+  t3CodeSubagentInstructions,
   type T3AcpInstructionState,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -42,19 +43,30 @@ export function buildAcpInstructionSections(
           : ACP_DEFAULT_MODE_INSTRUCTIONS,
     },
     ...(state.hasT3Mcp
-      ? [
-          ...(state.hasBrowserTools
-            ? [{ id: "browser", content: T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim() }]
-            : []),
-          ...(state.hasDeviceTools
-            ? [{ id: "devices", content: T3_CODE_DEVICE_TOOL_INSTRUCTIONS }]
-            : []),
-          { id: "orchestration", content: T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim() },
-          ...(state.toolExposure === "deferred-proxy"
-            ? [{ id: "deferred_proxy", content: ACP_DEFERRED_PROXY_INSTRUCTIONS }]
-            : []),
-          { id: "acp_fallback", content: ACP_MCP_FALLBACK_INSTRUCTIONS },
-        ]
+      ? state.subagent === true
+        ? [
+            {
+              id: "subagent",
+              content: t3CodeSubagentInstructions({
+                hasBrowserTools: state.hasBrowserTools,
+                hasDeviceTools: state.hasDeviceTools,
+                toolExposure: state.toolExposure,
+              }),
+            },
+          ]
+        : [
+            ...(state.hasBrowserTools
+              ? [{ id: "browser", content: T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim() }]
+              : []),
+            ...(state.hasDeviceTools
+              ? [{ id: "devices", content: T3_CODE_DEVICE_TOOL_INSTRUCTIONS }]
+              : []),
+            { id: "orchestration", content: T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim() },
+            ...(state.toolExposure === "deferred-proxy"
+              ? [{ id: "deferred_proxy", content: ACP_DEFERRED_PROXY_INSTRUCTIONS }]
+              : []),
+            { id: "acp_fallback", content: ACP_MCP_FALLBACK_INSTRUCTIONS },
+          ]
       : []),
   ];
 }
