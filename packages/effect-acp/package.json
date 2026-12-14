@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     "./client": "./src/client.ts",
+    "./multiplex": "./src/multiplex.ts",
     "./agent": "./src/agent.ts",
     "./schema": "./src/schema.ts",
     "./compat": "./src/compat.ts",

@@ -22,6 +22,7 @@ import {
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useRightPanelStore } from "~/rightPanelStore";
+import { triggerA4AntigravityTypingPrewarm } from "../../a4Plugins/client";
 import {
   importPastedComposerText,
   type PastedComposerClipboard,
@@ -1723,22 +1724,52 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     setComposerDraftPrompt(composerDraftTarget, nextPrompt);
   };
 
-  const addComposerImage = (image: ComposerImageAttachment, addition?: AttachmentAddition) =>
-    addComposerDraftImages(attachmentDraftTarget, [image], addition ? { addition } : undefined);
+  const prewarmSelectedProviderOnInput = () => {
+    if (selectedProvider !== "antigravity" || !selectedInstanceId) return;
+    if (routeKind === "server" && activeThreadId) {
+      triggerA4AntigravityTypingPrewarm(environmentId, {
+        instanceId: selectedInstanceId,
+        threadId: activeThreadId,
+        ...(activeProjectId ? { projectId: activeProjectId } : {}),
+      });
+      return;
+    }
+    if (activeProjectId) {
+      triggerA4AntigravityTypingPrewarm(environmentId, {
+        instanceId: selectedInstanceId,
+        projectId: activeProjectId,
+      });
+      return;
+    }
+    triggerA4AntigravityTypingPrewarm(environmentId, {
+      instanceId: selectedInstanceId,
+      scratch: true,
+    });
+  };
+
+  const addComposerImage = (image: ComposerImageAttachment, addition?: AttachmentAddition) => {
+    prewarmSelectedProviderOnInput();
+    return addComposerDraftImages(attachmentDraftTarget, [image], addition ? { addition } : undefined);
+  };
 
   const addComposerImagesToDraft = (
     images: ComposerImageAttachment[],
     addition?: AttachmentAddition,
-  ) => addComposerDraftImages(attachmentDraftTarget, images, addition ? { addition } : undefined);
+  ) => {
+    if (images.length > 0) prewarmSelectedProviderOnInput();
+    return addComposerDraftImages(attachmentDraftTarget, images, addition ? { addition } : undefined);
+  };
 
   const addComposerFilesToDraft = (
     files: ComposerFileAttachment[],
     options?: { readonly allowDuplicates?: boolean; readonly addition?: AttachmentAddition },
-  ) =>
-    addComposerDraftFiles(attachmentDraftTarget, files, {
+  ) => {
+    if (files.length > 0) prewarmSelectedProviderOnInput();
+    return addComposerDraftFiles(attachmentDraftTarget, files, {
       ...options,
       appendReference: questionAttachmentTarget === null,
     });
+  };
 
   const removeComposerImageFromDraft = (imageId: string) => {
     if (questionAttachmentTarget && activePendingIsResponding) return;
@@ -2111,6 +2142,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     fromHistory = false,
   ) => {
     refreshWorkspaceSnapshotOnTyping();
+    if (textChanged && nextPrompt.trim().length > 0) {
+      prewarmSelectedProviderOnInput();
+    }
     const updateTrigger = () => {
       if (textChanged) {
         editComposerTrigger(nextPrompt, expandedCursor, cursorAdjacentToMention);

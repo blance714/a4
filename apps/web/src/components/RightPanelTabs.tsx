@@ -1,5 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { mSource, msg, T, useGT, useMessages } from "gt-react";
+import { useA4ActivePanels } from "~/a4Ui/panelRegistryStore";
+import type { A4ActivePluginPanelInfo } from "~/a4Plugins/types";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import {
   preloadPullRequestDetailPanel,
@@ -49,6 +51,7 @@ import {
   FileDiff,
   Files,
   Globe2,
+  Layers,
   MessagesSquare,
   Plus,
   TerminalSquare,
@@ -183,6 +186,7 @@ export interface RightPanelTabsProps {
   onAddSubagents?: (() => void) | undefined;
   /** Absent where side chats are not offered. */
   onAddSideChat?: (() => void) | undefined;
+  onAddA4Panel?: ((panel: A4ActivePluginPanelInfo) => void) | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
   diffAvailable: boolean;
@@ -378,6 +382,8 @@ function RightPanelEmptyState(props: {
   onAddSubagents?: (() => void) | undefined;
   /** Absent where side chats are not offered. */
   onAddSideChat?: (() => void) | undefined;
+  a4Panels?: ReadonlyArray<A4ActivePluginPanelInfo>;
+  onAddA4Panel?: ((panel: A4ActivePluginPanelInfo) => void) | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
   diffAvailable: boolean;
@@ -480,6 +486,17 @@ function RightPanelEmptyState(props: {
           },
         ]
       : []),
+    ...(props.onAddA4Panel && props.a4Panels
+      ? props.a4Panels.map((panel) => ({
+          key: `a4-panel:${panel.pluginId}:${panel.panelId}`,
+          rawTitle: panel.title,
+          icon: Layers,
+          shortcut: panel.shortcut ?? "",
+          available: true,
+          disabledReason: "",
+          onClick: () => props.onAddA4Panel?.(panel),
+        }))
+      : []),
   ] as const;
 
   type SurfaceAction = (typeof actions)[number];
@@ -569,7 +586,7 @@ function RightPanelEmptyState(props: {
           {actions.map((action) =>
             action.available ? (
               <div
-                key={action.label}
+                key={"key" in action ? action.key : action.label}
                 className="group relative"
                 onMouseEnter={() => setHighlight(availableActions.indexOf(action))}
                 onMouseLeave={() =>
@@ -593,14 +610,19 @@ function RightPanelEmptyState(props: {
                   <span
                     className={cn(
                       "min-w-0 flex-1 truncate",
-                      action.label === "Browser" && props.browserProfiles.length > 1 && "pr-7",
+                      "label" in action &&
+                        action.label === "Browser" &&
+                        props.browserProfiles.length > 1 &&
+                        "pr-7",
                     )}
                   >
-                    {messages(action.label)}
+                    {"rawTitle" in action ? action.rawTitle : messages(action.label)}
                   </span>
-                  <Kbd>{action.shortcut}</Kbd>
+                  {action.shortcut ? <Kbd>{action.shortcut}</Kbd> : null}
                 </button>
-                {action.label === "Browser" && props.browserProfiles.length > 1 ? (
+                {"label" in action &&
+                action.label === "Browser" &&
+                props.browserProfiles.length > 1 ? (
                   <Menu>
                     <MenuTrigger
                       render={
@@ -631,7 +653,7 @@ function RightPanelEmptyState(props: {
               </div>
             ) : (
               <DisabledReasonTooltip
-                key={action.label}
+                key={"key" in action ? action.key : action.label}
                 reason={action.disabledReason}
                 trigger={
                   <div
@@ -641,7 +663,9 @@ function RightPanelEmptyState(props: {
                     className="flex h-8 w-full cursor-default items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm opacity-50"
                   >
                     {actionIcon(action, "size-4")}
-                    <span className="min-w-0 flex-1 truncate">{messages(action.label)}</span>
+                    <span className="min-w-0 flex-1 truncate">
+                      {"rawTitle" in action ? action.rawTitle : messages(action.label)}
+                    </span>
                     <Kbd>{action.shortcut}</Kbd>
                   </div>
                 }
@@ -663,6 +687,8 @@ function surfaceTitle(
   switch (surface.kind) {
     case "diff":
       return resolve(msg("Diff"));
+    case "a4-panel":
+      return surface.title;
     case "files":
       return resolve(msg("Files"));
     case "file":
@@ -759,6 +785,8 @@ function SurfaceIcon({
       return <PreviewFavicon capturedUrl={previewCapturedUrl} url={previewUrl} />;
     case "diff":
       return <FileDiff className="size-3 shrink-0" />;
+    case "a4-panel":
+      return <Layers className="size-3 shrink-0" />;
     case "files":
       return <Files className="size-3 shrink-0" />;
     case "file":
@@ -1367,6 +1395,8 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
     });
   };
 
+  const a4Panels = useA4ActivePanels(props.onAddA4Panel ? props.environmentId : null);
+
   const addSurfaceActions = [
     {
       label: msg("Browser"),
@@ -1450,6 +1480,17 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             onClick: props.onAddSideChat,
           },
         ]
+      : []),
+    ...(props.onAddA4Panel
+      ? a4Panels.map((panel) => ({
+          key: `a4-panel:${panel.pluginId}:${panel.panelId}`,
+          rawTitle: panel.title,
+          icon: Layers,
+          shortcut: panel.shortcut ?? "",
+          available: true,
+          disabledReason: "",
+          onClick: () => props.onAddA4Panel?.(panel),
+        }))
       : []),
   ] as const;
   const canAddSurface = addSurfaceActions.some((action) => action.available);
@@ -1863,9 +1904,12 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                   >
                     {addSurfaceActions.map((action) => {
                       const Icon = action.icon;
-                      if (action.label === "Browser" && action.available) {
+                      const actionKey = "key" in action ? action.key : action.label;
+                      const displayLabel =
+                        "rawTitle" in action ? action.rawTitle : messages(action.label);
+                      if ("label" in action && action.label === "Browser" && action.available) {
                         return (
-                          <MenuSub key={action.label}>
+                          <MenuSub key={actionKey}>
                             <MenuSubTrigger
                               className="[&>svg:last-child]:ms-0"
                               aria-keyshortcuts={action.shortcut}
@@ -1882,7 +1926,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                               }}
                             >
                               <Icon />
-                              {messages(action.label)}
+                              {displayLabel}
                               <MenuShortcut>{action.shortcut}</MenuShortcut>
                             </MenuSubTrigger>
                             <MenuSubPopup className="max-w-56">
@@ -1905,7 +1949,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                       }
                       return (
                         <SurfaceMenuItem
-                          key={action.label}
+                          key={actionKey}
                           available={action.available}
                           disabledReason={action.disabledReason}
                           shortcut={action.shortcut}
@@ -1913,7 +1957,7 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
                           onClick={action.onClick}
                         >
                           <Icon />
-                          {messages(action.label)}
+                          {displayLabel}
                         </SurfaceMenuItem>
                       );
                     })}
@@ -1998,6 +2042,8 @@ export function RightPanelTabs({ ref, ...props }: RightPanelTabsProps) {
             onAddDevice={props.onAddDevice}
             onAddSubagents={props.onAddSubagents}
             onAddSideChat={props.onAddSideChat}
+            a4Panels={a4Panels}
+            onAddA4Panel={props.onAddA4Panel}
             browserAvailable={props.browserAvailable}
             terminalAvailable={props.terminalAvailable}
             diffAvailable={props.diffAvailable}

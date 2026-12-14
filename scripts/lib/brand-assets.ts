@@ -35,9 +35,19 @@ export const BRAND_ASSET_PATHS = {
   developmentWebAppleTouchIconPng: "assets/dev/blueprint-web-apple-touch-180.png",
   developmentWebIcon192Png: "assets/dev/blueprint-web-icon-192x192.png",
   developmentWebIcon512Png: "assets/dev/blueprint-web-icon-512x512.png",
+
+  a4MacIconPng: "assets/a4/a4-macos-1024.png",
+  a4LinuxIconPng: "assets/a4/a4-universal-1024.png",
+  a4WindowsIconIco: "assets/a4/a4-windows.ico",
+  a4WebFaviconIco: "assets/a4/a4-web-favicon.ico",
+  a4WebFavicon16Png: "assets/a4/a4-web-favicon-16x16.png",
+  a4WebFavicon32Png: "assets/a4/a4-web-favicon-32x32.png",
+  a4WebAppleTouchIconPng: "assets/a4/a4-web-apple-touch-180.png",
+  a4WebIcon192Png: "assets/a4/a4-web-icon-192x192.png",
+  a4WebIcon512Png: "assets/a4/a4-web-icon-512x512.png",
 } as const;
 
-export type WebAssetBrand = "development" | "nightly" | "production";
+export type WebAssetBrand = "development" | "nightly" | "production" | "a4";
 
 export const WEB_ASSET_CHANNELS = ["latest", "nightly"] as const;
 
@@ -85,6 +95,14 @@ const WEB_ICON_SOURCE_PATHS_BY_BRAND = {
     appleTouchIconPng: BRAND_ASSET_PATHS.productionWebAppleTouchIconPng,
     icon192Png: BRAND_ASSET_PATHS.productionWebIcon192Png,
     icon512Png: BRAND_ASSET_PATHS.productionWebIcon512Png,
+  },
+  a4: {
+    faviconIco: BRAND_ASSET_PATHS.a4WebFaviconIco,
+    favicon16Png: BRAND_ASSET_PATHS.a4WebFavicon16Png,
+    favicon32Png: BRAND_ASSET_PATHS.a4WebFavicon32Png,
+    appleTouchIconPng: BRAND_ASSET_PATHS.a4WebAppleTouchIconPng,
+    icon192Png: BRAND_ASSET_PATHS.a4WebIcon192Png,
+    icon512Png: BRAND_ASSET_PATHS.a4WebIcon512Png,
   },
 } as const satisfies Record<WebAssetBrand, Record<keyof typeof WEB_ICON_TARGET_FILENAMES, string>>;
 

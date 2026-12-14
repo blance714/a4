@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     "./server/AcpSessionRuntime": "./src/server/AcpSessionRuntime.ts",
+    "./server/AcpSharedProcess": "./src/server/AcpSharedProcess.ts",
     "./server/adapter": "./src/server/adapter.ts",
     "./server/capabilities": "./src/server/capabilities.ts",
     "./server/clientPolicy": "./src/server/clientPolicy.ts",

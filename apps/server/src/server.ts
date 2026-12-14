@@ -205,6 +205,8 @@ import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as PrivateNetworkListener from "./environment/PrivateNetworkListener.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as AuthHttp from "./auth/http.ts";
+import * as A4PluginsHttp from "./a4Plugins/A4PluginsHttp.ts";
+import { loadDefaultA4Plugins } from "./a4Plugins/PluginLoader.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as CodexManagedTokenBroker from "./provider/CodexManagedTokenBroker.ts";
@@ -1056,6 +1058,7 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerHttp.layerAttachmentUploadRoute,
     GuestHttp.layer,
     LinkThreadHttp.layer,
+    A4PluginsHttp.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
@@ -1174,6 +1177,8 @@ export const layerApplication = Layer.unwrap(
     const cloudLinkParked = yield* Deferred.make<void>();
     const routesReady = yield* Deferred.make<void>();
     const layerLauncher = ServiceLauncherClient.layer;
+
+    void loadDefaultA4Plugins().catch(() => []);
 
     const layerHttpListening = Layer.effectDiscard(
       Effect.gen(function* () {

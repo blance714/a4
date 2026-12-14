@@ -1,0 +1,194 @@
+name: A4 Upstream Sync & Auto-Rebase
+
+on:
+  schedule:
+    # Every 12 hours, offset from top-of-hour runner congestion.
+    - cron: "23 2,14 * * *"
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: "A4 integration branch to rebase onto pingdotgg/t3code:main"
+        required: false
+        default: "a4"
+        type: string
+      trigger_release_on_upstream_tag:
+        description: "Trigger A4 release workflow when upstream publishes a new stable T3 Code release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: a4-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Rebase A4 onto upstream T3 Code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      UPSTREAM_REPO: pingdotgg/t3code
+      TARGET_BRANCH: ${{ inputs.target_branch || 'a4' }}
+    steps:
+      - name: Checkout A4 repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ inputs.target_branch || github.ref_name }}
+          fetch-depth: 0
+          submodules: false
+
+      - name: Fetch upstream & attempt rebase
+        id: rebase
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git" || \
+            git remote set-url upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --tags --prune upstream main
+
+          # Keep `upstream-main` on our fork as a clean mirror without triggering upstream `branches: [main]` workflows.
+          git push origin "refs/remotes/upstream/main:refs/heads/upstream-main" --force || true
+
+          if ! git show-ref --verify --quiet "refs/heads/${TARGET_BRANCH}"; then
+            git checkout -B "${TARGET_BRANCH}" HEAD
+          fi
+
+          PRE_HEAD="$(git rev-parse HEAD)"
+          UPSTREAM_SHA="$(git rev-parse upstream/main)"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream/main (${UPSTREAM_SHA})."
+            echo "rebased=false" >> "$GITHUB_OUTPUT"
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          set +e
+          REBASE_OUT="$(git rebase upstream/main 2>&1)"
+          REBASE_STATUS=$?
+          set -e
+
+          if [[ "$REBASE_STATUS" -ne 0 ]]; then
+            CONFLICT_FILES="$(git diff --name-only --diff-filter=U || true)"
+            git rebase --abort || true
+            echo "rebased=false" >> "$GITHUB_OUTPUT"
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+
+            gh label create "a4-rebase-conflict" --color "D93F0B" --description "Automated A4 upstream rebase conflict" --force || true
+            EXISTING_ISSUE="$(gh issue list --label a4-rebase-conflict --state open --json number --jq '.[0].number // empty')"
+            BODY=$(cat <<EOF
+          Automated rebase of \`${TARGET_BRANCH}\` onto [\`${UPSTREAM_REPO}@${UPSTREAM_SHA:0:10}\`](https://github.com/${UPSTREAM_REPO}/commit/${UPSTREAM_SHA}) hit a conflict and left \`${TARGET_BRANCH}\` untouched at \`${PRE_HEAD:0:10}\`.
+
+          ### Conflicting files
+          \`\`\`
+          ${CONFLICT_FILES:-"(see rebase log below)"}
+          \`\`\`
+
+          ### Git rebase output
+          \`\`\`
+          ${REBASE_OUT}
+          \`\`\`
+          EOF
+            )
+            if [[ -n "$EXISTING_ISSUE" ]]; then
+              gh issue comment "$EXISTING_ISSUE" --body "$BODY"
+            else
+              gh issue create \
+                --title "A4 auto-rebase conflict onto ${UPSTREAM_REPO}@${UPSTREAM_SHA:0:7}" \
+                --label "a4-rebase-conflict" \
+                --body "$BODY"
+            fi
+            exit 1
+          fi
+
+          echo "Rebase onto ${UPSTREAM_SHA} succeeded cleanly."
+          echo "rebased=true" >> "$GITHUB_OUTPUT"
+          echo "conflict=false" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Vite+ & workspace dependencies
+        if: steps.rebase.outputs.rebased == 'true'
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Build A4 plugins & verify typecheck + A4 test suite
+        if: steps.rebase.outputs.rebased == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/build-a4-plugins.ts
+          vp exec effect-tsgo vp check --no-fmt --no-error-on-unmatched-pattern \
+            packages/shared \
+            packages/effect-acp \
+            packages/provider-acp \
+            apps/server \
+            apps/desktop \
+            apps/web \
+            scripts
+          vp test run \
+            packages/effect-acp/src/multiplex.test.ts \
+            packages/provider-acp/src/server/AcpSharedProcess.test.ts \
+            apps/server/src/a4Plugins/acpPluginHooksIntegration.test.ts \
+            apps/server/src/a4Plugins/TokenDietBenchmark.test.ts \
+            apps/server/src/a4Plugins/A4PluginsHttp.test.ts \
+            apps/server/src/provider/acp/AntigravityAcpSupport.test.ts \
+            scripts/resolve-a4-release-version.test.ts
+
+      - name: Push verified rebased branch & close resolved conflict issues
+        if: steps.rebase.outputs.rebased == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git push origin "HEAD:refs/heads/${TARGET_BRANCH}" --force-with-lease
+          OPEN_ISSUES="$(gh issue list --label a4-rebase-conflict --state open --json number --jq '.[].number')"
+          for num in $OPEN_ISSUES; do
+            gh issue close "$num" --comment "Resolved automatically: \`${TARGET_BRANCH}\` rebased cleanly onto \`${{ steps.rebase.outputs.upstream_sha }}\` and passed verification."
+          done
+
+      - name: Setup Node runtime for release check
+        if: steps.rebase.outputs.rebased != 'true' && inputs.trigger_release_on_upstream_tag != false
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install: "false"
+
+      - name: Check upstream official release & dispatch A4 release if needed
+        if: ${{ inputs.trigger_release_on_upstream_tag != false }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_LATEST_TAG="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name // empty' || true)"
+          if [[ -z "$UPSTREAM_LATEST_TAG" ]]; then
+            echo "No upstream stable release found."
+            exit 0
+          fi
+
+          gh release list --repo "${{ github.repository }}" --limit 100 --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/a4-tags.txt" || true
+          git tag -l 'v*-a4.*' >> "$RUNNER_TEMP/a4-tags.txt" || true
+
+          DECISION_FILE="$RUNNER_TEMP/a4-release-decision.env"
+          GITHUB_OUTPUT="$DECISION_FILE" node scripts/resolve-a4-release-version.ts \
+            --upstream-tag "$UPSTREAM_LATEST_TAG" \
+            --existing-tags-file "$RUNNER_TEMP/a4-tags.txt" \
+            --github-output
+
+          source "$DECISION_FILE"
+          if [[ "${should_release:-false}" == "true" && -n "${version:-}" ]]; then
+            echo "Dispatching A4 release ${version} to sync with upstream ${UPSTREAM_LATEST_TAG}..."
+            gh workflow run a4-release.yml \
+              --ref "${TARGET_BRANCH}" \
+              -f version="${version}" \
+              -f reason="Synced with official T3 Code ${UPSTREAM_LATEST_TAG}"
+          fi

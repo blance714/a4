@@ -143,6 +143,13 @@ export interface AcpSessionRuntimeOptions {
   readonly onUndecodableNotification?: EffectAcpClient.AcpClientOptions["onUndecodableNotification"];
   /** Unadvertised model IDs accepted by the config option; the agent validates them. */
   readonly customModels?: ReadonlyArray<string>;
+  readonly sharedClient?: (
+    leaseOptions: import("./AcpSharedProcess.ts").AcpSharedClientLeaseRequest,
+  ) => Effect.Effect<
+    import("./AcpSharedProcess.ts").AcpSharedClientLease,
+    EffectAcpErrors.AcpError,
+    Scope.Scope
+  >;
 }
 
 export interface AcpSessionRequestLogEvent {
@@ -504,122 +511,171 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ),
     );
 
-  const spawnCommand =
-    options.spawn.shell === false
-      ? { command: options.spawn.command, args: options.spawn.args, shell: false }
-      : yield* resolveSpawnCommand(options.spawn.command, options.spawn.args, {
-          ...(options.spawn.env ? { env: options.spawn.env } : {}),
-          extendEnv: spawnExtendsEnv(options.spawn),
-        });
-  const commandLookupEnv = spawnExtendsEnv(options.spawn)
-    ? { ...process.env, ...options.spawn.env }
-    : (options.spawn.env ?? {});
-  const agentScope = yield* AgentScope;
-  const scopedLaunch = yield* agentScope.wrap({
-    command: spawnCommand.command,
-    args: spawnCommand.args,
-    name: "acp",
-    threadId: yield* AgentScopeThreadId,
-    env: commandLookupEnv,
-  });
-  // A shell launch (a Windows .cmd) keeps its command line; its scope can only hold it once it runs.
-  const scopedSpawnCommand = spawnCommand.shell ? spawnCommand : { ...scopedLaunch, shell: false };
-  // Finalizers run in reverse order: reap detached work after terminating the agent.
-  const scopeUnit = scopedLaunch.unit;
-  const stopper = createScopeStopper(agentScope, scopeUnit);
-  yield* Scope.addFinalizer(runtimeScope, stopper.stop());
-  const child = yield* spawner
-    .spawn(
-      ChildProcess.make(scopedSpawnCommand.command, scopedSpawnCommand.args, {
-        ...(options.spawn.cwd ? { cwd: options.spawn.cwd } : {}),
-        ...(options.spawn.env || scopedLaunch.env
-          ? { env: { ...options.spawn.env, ...scopedLaunch.env } }
+  let acp: EffectAcpClient.AcpClient["Service"];
+  let retireTransport: Effect.Effect<void>;
+  let beginTeardown: (() => void) | undefined;
+  if (options.sharedClient !== undefined) {
+    const lease = yield* options
+      .sharedClient({
+        ...(options.protocolLogging?.logger ? { logger: options.protocolLogging.logger } : {}),
+        ...(options.onIncomingRequest ? { onIncomingRequest: options.onIncomingRequest } : {}),
+        ...(options.onOutgoingResponse ? { onOutgoingResponse: options.onOutgoingResponse } : {}),
+        ...(options.onOutgoingResponseFailure
+          ? { onOutgoingResponseFailure: options.onOutgoingResponseFailure }
           : {}),
-        extendEnv: spawnExtendsEnv(options.spawn),
-        shell: scopedSpawnCommand.shell,
-        // Without it, closing the runtime waits forever on an agent that ignores SIGTERM.
-        forceKillAfter: "5 seconds",
-      }),
-    )
-    .pipe(
-      Effect.provideService(Scope.Scope, runtimeScope),
-      Effect.mapError(
-        (cause) =>
-          new EffectAcpErrors.AcpSpawnError({
-            command: options.spawn.command,
-            cause,
-          }),
-      ),
+        ...(options.onUndecodableNotification
+          ? { onUndecodableNotification: options.onUndecodableNotification }
+          : {}),
+        onStderr: (chunk) =>
+          Ref.update(stderrTailRef, (current) => appendAcpStderrTail(current, chunk)).pipe(
+            Effect.andThen(
+              options.onStderr ? options.onStderr(chunk.slice(-maxStderrChunkLength)) : Effect.void,
+            ),
+            Effect.catch((error) =>
+              Effect.gen(function* () {
+                yield* recordTermination(error);
+                yield* Deferred.fail(stderrFailure, error);
+                yield* Scope.close(runtimeScope, Exit.fail(error)).pipe(
+                  Effect.forkDetach,
+                  Effect.asVoid,
+                );
+              }),
+            ),
+          ),
+        onTermination: (error) =>
+          recordTermination(error).pipe(
+            Effect.ensuring(
+              Scope.close(runtimeScope, Exit.fail(error)).pipe(Effect.forkDetach, Effect.asVoid),
+            ),
+          ),
+      })
+      .pipe(Effect.provideService(Scope.Scope, runtimeScope));
+    yield* Scope.addFinalizer(
+      runtimeScope,
+      Deferred.succeed(stderrDrained, undefined).pipe(Effect.asVoid),
     );
-
-  yield* trackAgentProcess(agentScope, runtimeScope, child.pid, "acp", yield* AgentScopeThreadId);
-  // Detached children can keep stdout open, delaying protocol termination.
-  if (scopeUnit !== undefined) {
-    yield* agentScope.hold(scopeUnit, child.pid);
-    yield* child.exitCode.pipe(
-      Effect.matchEffect({
-        onFailure: (cause) => stopper.stop(exitSignalFromCause(cause) === "SIGKILL"),
-        onSuccess: () => stopper.stop(false),
-      }),
-      Effect.forkIn(runtimeScope),
-    );
-  }
-
-  // Registered last of the finalizers that kill the agent, so it runs before them.
-  yield* Scope.addFinalizer(runtimeScope, Effect.sync(stopper.beginTeardown));
-  yield* child.stderr.pipe(
-    Stream.decodeText(),
-    Stream.runForEach((chunk) =>
-      Ref.update(stderrTailRef, (current) => appendAcpStderrTail(current, chunk)).pipe(
-        Effect.andThen(
-          options.onStderr ? options.onStderr(chunk.slice(-maxStderrChunkLength)) : Effect.void,
+    acp = lease.client;
+    retireTransport = Scope.close(runtimeScope, Exit.void).pipe(Effect.ignore);
+  } else {
+    const spawnCommand =
+      options.spawn.shell === false
+        ? { command: options.spawn.command, args: options.spawn.args, shell: false }
+        : yield* resolveSpawnCommand(options.spawn.command, options.spawn.args, {
+            ...(options.spawn.env ? { env: options.spawn.env } : {}),
+            extendEnv: spawnExtendsEnv(options.spawn),
+          });
+    const commandLookupEnv = spawnExtendsEnv(options.spawn)
+      ? { ...process.env, ...options.spawn.env }
+      : (options.spawn.env ?? {});
+    const agentScope = yield* AgentScope;
+    const scopedLaunch = yield* agentScope.wrap({
+      command: spawnCommand.command,
+      args: spawnCommand.args,
+      name: "acp",
+      threadId: yield* AgentScopeThreadId,
+      env: commandLookupEnv,
+    });
+    // A shell launch (a Windows .cmd) keeps its command line; its scope can only hold it once it runs.
+    const scopedSpawnCommand = spawnCommand.shell ? spawnCommand : { ...scopedLaunch, shell: false };
+    // Finalizers run in reverse order: reap detached work after terminating the agent.
+    const scopeUnit = scopedLaunch.unit;
+    const stopper = createScopeStopper(agentScope, scopeUnit);
+    yield* Scope.addFinalizer(runtimeScope, stopper.stop());
+    const child = yield* spawner
+      .spawn(
+        ChildProcess.make(scopedSpawnCommand.command, scopedSpawnCommand.args, {
+          ...(options.spawn.cwd ? { cwd: options.spawn.cwd } : {}),
+          ...(options.spawn.env || scopedLaunch.env
+            ? { env: { ...options.spawn.env, ...scopedLaunch.env } }
+            : {}),
+          extendEnv: spawnExtendsEnv(options.spawn),
+          shell: scopedSpawnCommand.shell,
+          // Without it, closing the runtime waits forever on an agent that ignores SIGTERM.
+          forceKillAfter: "5 seconds",
+        }),
+      )
+      .pipe(
+        Effect.provideService(Scope.Scope, runtimeScope),
+        Effect.mapError(
+          (cause) =>
+            new EffectAcpErrors.AcpSpawnError({
+              command: options.spawn.command,
+              cause,
+            }),
         ),
-        Effect.catch((error) =>
-          Effect.gen(function* () {
-            stopper.beginTeardown();
-            yield* recordTermination(error);
-            yield* Deferred.fail(stderrFailure, error);
-            yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
-          }),
-        ),
-      ),
-    ),
-    Effect.ensuring(Deferred.succeed(stderrDrained, undefined)),
-    Effect.ignore,
-    Effect.forkIn(runtimeScope),
-  );
+      );
 
-  const acpContext = yield* Layer.build(
-    EffectAcpClient.layerChildProcess(child, {
-      ...(options.transformStdout ? { transformStdout: options.transformStdout } : {}),
-      ...(options.transformSessionUpdate
-        ? { transformSessionUpdate: options.transformSessionUpdate }
-        : {}),
-      ...(options.protocolLogging?.logIncoming !== undefined
-        ? { logIncoming: options.protocolLogging.logIncoming }
-        : {}),
-      ...(options.protocolLogging?.logOutgoing !== undefined
-        ? { logOutgoing: options.protocolLogging.logOutgoing }
-        : {}),
-      ...(options.protocolLogging?.logger ? { logger: options.protocolLogging.logger } : {}),
-      ...(options.onIncomingRequest ? { onIncomingRequest: options.onIncomingRequest } : {}),
-      onTermination: (error) =>
-        recordTermination(error).pipe(
-          Effect.ensuring(
-            Scope.close(runtimeScope, Exit.fail(error)).pipe(Effect.forkDetach, Effect.asVoid),
+    yield* trackAgentProcess(agentScope, runtimeScope, child.pid, "acp", yield* AgentScopeThreadId);
+    // Detached children can keep stdout open, delaying protocol termination.
+    if (scopeUnit !== undefined) {
+      yield* agentScope.hold(scopeUnit, child.pid);
+      yield* child.exitCode.pipe(
+        Effect.matchEffect({
+          onFailure: (cause) => stopper.stop(exitSignalFromCause(cause) === "SIGKILL"),
+          onSuccess: () => stopper.stop(false),
+        }),
+        Effect.forkIn(runtimeScope),
+      );
+    }
+
+    // Registered last of the finalizers that kill the agent, so it runs before them.
+    yield* Scope.addFinalizer(runtimeScope, Effect.sync(stopper.beginTeardown));
+    yield* child.stderr.pipe(
+      Stream.decodeText(),
+      Stream.runForEach((chunk) =>
+        Ref.update(stderrTailRef, (current) => appendAcpStderrTail(current, chunk)).pipe(
+          Effect.andThen(
+            options.onStderr ? options.onStderr(chunk.slice(-maxStderrChunkLength)) : Effect.void,
+          ),
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              stopper.beginTeardown();
+              yield* recordTermination(error);
+              yield* Deferred.fail(stderrFailure, error);
+              yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
+            }),
           ),
         ),
-      ...(options.onOutgoingResponseFailure
-        ? { onOutgoingResponseFailure: options.onOutgoingResponseFailure }
-        : {}),
-      ...(options.onOutgoingResponse ? { onOutgoingResponse: options.onOutgoingResponse } : {}),
-      ...(options.onUndecodableNotification
-        ? { onUndecodableNotification: options.onUndecodableNotification }
-        : {}),
-    }),
-  ).pipe(Effect.provideService(Scope.Scope, runtimeScope));
+      ),
+      Effect.ensuring(Deferred.succeed(stderrDrained, undefined)),
+      Effect.ignore,
+      Effect.forkIn(runtimeScope),
+    );
 
-  const acp = yield* Effect.service(EffectAcpClient.AcpClient).pipe(Effect.provide(acpContext));
+    beginTeardown = stopper.beginTeardown;
+    const acpContext = yield* Layer.build(
+      EffectAcpClient.layerChildProcess(child, {
+        ...(options.transformStdout ? { transformStdout: options.transformStdout } : {}),
+        ...(options.transformSessionUpdate
+          ? { transformSessionUpdate: options.transformSessionUpdate }
+          : {}),
+        ...(options.protocolLogging?.logIncoming !== undefined
+          ? { logIncoming: options.protocolLogging.logIncoming }
+          : {}),
+        ...(options.protocolLogging?.logOutgoing !== undefined
+          ? { logOutgoing: options.protocolLogging.logOutgoing }
+          : {}),
+        ...(options.protocolLogging?.logger ? { logger: options.protocolLogging.logger } : {}),
+        ...(options.onIncomingRequest ? { onIncomingRequest: options.onIncomingRequest } : {}),
+        onTermination: (error) =>
+          recordTermination(error).pipe(
+            Effect.ensuring(
+              Scope.close(runtimeScope, Exit.fail(error)).pipe(Effect.forkDetach, Effect.asVoid),
+            ),
+          ),
+        ...(options.onOutgoingResponseFailure
+          ? { onOutgoingResponseFailure: options.onOutgoingResponseFailure }
+          : {}),
+        ...(options.onOutgoingResponse ? { onOutgoingResponse: options.onOutgoingResponse } : {}),
+        ...(options.onUndecodableNotification
+          ? { onUndecodableNotification: options.onUndecodableNotification }
+          : {}),
+      }),
+    ).pipe(Effect.provideService(Scope.Scope, runtimeScope));
+
+    acp = yield* Effect.service(EffectAcpClient.AcpClient).pipe(Effect.provide(acpContext));
+    retireTransport = child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
+  }
 
   // Counts applied `config_option_update`s; see setConfigOption.
   const configOptionUpdates = yield* Ref.make(0);
@@ -1246,9 +1302,9 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   const retireRuntime = Effect.fn("AcpSessionRuntime.retireRuntime")(function* (
     error: EffectAcpErrors.AcpError,
   ) {
-    stopper.beginTeardown();
+    beginTeardown?.();
     yield* recordTermination(error);
-    yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
+    yield* retireTransport;
   });
 
   const joinPrompt = (

@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.ui.json",
+  "compilerOptions": {
+    "typeRoots": ["../../node_modules/@types"],
+    "types": ["node"],
+    "paths": {
+      "@a4/sdk": ["../../a4-sdk/index.d.ts"],
+      "@a4/ui": ["../../a4-ui/index.d.ts"],
+      "react": ["../../apps/web/node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["../../apps/web/node_modules/@types/react/jsx-runtime.d.ts"],
+      "lucide-react": ["../../apps/web/node_modules/lucide-react/dist/lucide-react.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
+}

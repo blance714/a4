@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "id": "a4-token-diet",
+  "name": "A4 Token Diet",
+  "version": "0.1.0",
+  "description": "Prefix-safe ACP instruction diet: deduplicates across idle/server restarts, trims OS-irrelevant fallback boilerplate, condenses verbose device/browser manuals, and injects a frozen All-or-Count deferred tool catalog.",
+  "entry": "./index.mjs",
+  "capabilities": {
+    "harness.acp.instructions": "^1.0"
+  },
+  "permissions": {
+    "fs": [],
+    "network": [],
+    "subprocess": [],
+    "secrets": []
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "dedupeAcrossRestarts": {
+        "type": "boolean",
+        "default": true,
+        "description": "Skip re-injecting identical <t3_code_instructions> after server restarts or idle session reloads."
+      },
+      "stripIrrelevantOsFallback": {
+        "type": "boolean",
+        "default": true,
+        "description": "Strip Windows PowerShell fallback text on POSIX platforms and condense ACP fallback when native T3 MCP is active."
+      },
+      "compactDeviceAndBrowserManuals": {
+        "type": "boolean",
+        "default": true,
+        "description": "Condense verbose device and browser manuals while preserving every hard invariant."
+      },
+      "injectCompactToolCatalog": {
+        "type": "boolean",
+        "default": true,
+        "description": "Append a frozen compact <t3_deferred_tool_catalog> for 1-shot tool_search(\"select:...\") discovery."
+      }
+    },
+    "additionalProperties": false
+  }
+}
