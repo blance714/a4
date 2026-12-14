@@ -542,6 +542,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
           BASE_VERSION: ${{ needs.prepare.outputs.base_version }}
@@ -574,11 +575,12 @@ jobs:
             fi
           } > "$NOTES_FILE"
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --notes-file "$NOTES_FILE" --prerelease=false --latest
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber
+            gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file "$NOTES_FILE" --prerelease=false --latest
           else
             gh release create "$TAG" release-assets/* \
+              --repo "${{ github.repository }}" \
               --target "$COMMIT_SHA" \
               --title "A4 ${VERSION}" \
               --notes-file "$NOTES_FILE" \
