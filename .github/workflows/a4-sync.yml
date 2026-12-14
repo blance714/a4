@@ -34,6 +34,7 @@ jobs:
     env:
       UPSTREAM_REPO: pingdotgg/t3code
       TARGET_BRANCH: ${{ inputs.target_branch || 'a4' }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - name: Checkout A4 repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
