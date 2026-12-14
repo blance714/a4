@@ -1126,7 +1126,7 @@ export const DESKTOP_EXTRA_RESOURCES = [
 export const A4_PLUGINS_EXTRA_RESOURCE = {
   from: "a4-plugins",
   to: "a4-plugins",
-  filter: ["**/*", "!**/src/**", "!**/tsconfig.json"],
+  filter: ["**/*", "!**/src/**", "!**/tsconfig*.json"],
 } as const;
 export const A4_MAC_ASSETS_CAR_EXTRA_RESOURCE = {
   from: "assets/a4/Assets.car",
@@ -3383,6 +3383,10 @@ function collectUnpackedAsarFiles(
 const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(function* (root: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const excludedDirectories = new Set([
+    path.join(root, "resources", "server-compile-cache"),
+    path.join(root, "resources", "a4-plugins"),
+  ]);
   const pendingDirectories = [root];
   let count = 0;
 
@@ -3392,6 +3396,7 @@ const countPayloadFiles = Effect.fn("desktopArtifact.countPayloadFiles")(functio
     const entries = yield* fs.readDirectory(directory);
     for (const entry of entries) {
       const entryPath = path.join(directory, entry);
+      if (excludedDirectories.has(entryPath)) continue;
       const stat = yield* fs.stat(entryPath);
       if (stat.type === "Directory") {
         pendingDirectories.push(entryPath);
