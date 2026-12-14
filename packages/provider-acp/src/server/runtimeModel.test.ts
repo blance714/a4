@@ -1418,6 +1418,39 @@ describe("extractMcpToolCallIdentity", () => {
     });
   });
 
+  it("canonicalizes hash-suffixed t3-code_<hex> MCP calls from multiplexed agy sessions", () => {
+    const directEager = toolCallFromUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_eager_mux",
+      kind: "execute",
+      title: "Run mcp_t3-code_cdd29961_orchestrator_capabilities",
+      status: "in_progress",
+      rawInput: {},
+    });
+    expect(extractMcpToolCallIdentity(directEager)).toEqual({
+      server: "t3-code",
+      tool: "orchestrator_capabilities",
+    });
+
+    const proxiedToolCall = toolCallFromUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "call_proxied_mux",
+      kind: "execute",
+      title: "MCP Tool tool_call",
+      status: "in_progress",
+      rawInput: {
+        ServerName: "t3-code_cdd29961",
+        ToolName: "tool_call",
+        Arguments: { name: "preview_status", arguments: {} },
+      },
+    });
+    expect(extractMcpToolCallIdentity(proxiedToolCall)).toEqual({
+      server: "t3-code",
+      tool: "preview_status",
+      input: {},
+    });
+  });
+
   it("recovers T3 identity from acp-mcp-call fallback commands", () => {
     const toolCall = toolCallFromUpdate({
       sessionUpdate: "tool_call",

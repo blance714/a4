@@ -72,11 +72,21 @@ import {
   antigravityAuthUsesBrowser,
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
+  makeAntigravityStdoutTransform,
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
 import type { AntigravityAcpRuntimeInput } from "../acp/AntigravityAcpSupport.ts";
+import { normalizeAntigravitySessionUpdate } from "../acp/AntigravityProtocol.ts";
+import {
+  buildAcpWorkspacePoolKey,
+  makeAcpSharedProcessPool,
+} from "@t3tools/provider-acp/server/AcpSharedProcess";
+import {
+  buildA4AntigravityFlavorHooks,
+  ensureA4AntigravityRuntimeLoaded,
+} from "../../a4Plugins/AntigravityFlavorBridge.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
 import {
@@ -384,6 +394,33 @@ export type AntigravityDriverEnv =
   | ModelCatalog.ModelCatalog
   | Path.Path
   | ProviderEventLoggers.ProviderEventLoggers;
+
+const SHARED_DAEMON_IDLE_GRACE_MS = 90_000;
+const SHARED_DAEMON_MAX_UNLEASED = 2;
+
+export interface AntigravityWorkspacePrewarmInput {
+  readonly cwd?: string;
+  readonly extraRoots?: ReadonlyArray<string>;
+  readonly scratch?: boolean;
+}
+
+type AntigravityPrewarmHandler = (
+  input: AntigravityWorkspacePrewarmInput,
+) => Effect.Effect<boolean>;
+
+const liveAntigravityPrewarmHandlers = new Map<string, AntigravityPrewarmHandler>();
+
+export function prewarmAntigravityInstanceWorkspace(
+  instanceId: string | undefined,
+  input: AntigravityWorkspacePrewarmInput,
+): Effect.Effect<boolean> {
+  if (instanceId !== undefined && instanceId.length > 0) {
+    const handler = liveAntigravityPrewarmHandlers.get(instanceId);
+    return handler === undefined ? Effect.succeed(false) : handler(input);
+  }
+  const firstHandler = liveAntigravityPrewarmHandlers.values().next().value;
+  return firstHandler === undefined ? Effect.succeed(false) : firstHandler(input);
+}
 
 export const AntigravityDriver: ProviderDriver<
   AntigravitySettings,
@@ -755,6 +792,120 @@ export const AntigravityDriver: ProviderDriver<
       | { readonly identity: ExternalExecutableIdentity; readonly version: string }
       | undefined;
 
+    const sharedProcessPool = yield* makeAcpSharedProcessPool({
+      idleGraceMs: SHARED_DAEMON_IDLE_GRACE_MS,
+      maxUnleasedDaemons: SHARED_DAEMON_MAX_UNLEASED,
+    }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(Scope.Scope, driverScope),
+    );
+    const sharedDaemonLogFiles = new Map<string, string>();
+
+    const stripSharedThreadEnvironment = (): NodeJS.ProcessEnv =>
+      Object.fromEntries(
+        Object.entries(processEnvironment).filter(
+          ([name]) =>
+            name.toUpperCase() !== "T3CODE_THREAD_ID" &&
+            !name.toUpperCase().startsWith("T3_ACP_MCP_"),
+        ),
+      );
+
+    const canonicalizePath = (targetPath: string): Effect.Effect<string> =>
+      fileSystem.realPath(targetPath).pipe(Effect.orElseSucceed(() => path.resolve(targetPath)));
+
+    const canonicalizeTopology = Effect.fn("AntigravityDriver.canonicalizeTopology")(function* (
+      cwd: string,
+      extraRoots?: ReadonlyArray<string>,
+    ) {
+      const canonicalCwd = yield* canonicalizePath(cwd);
+      const canonicalExtraRoots =
+        extraRoots === undefined || extraRoots.length === 0
+          ? []
+          : yield* Effect.forEach(extraRoots, canonicalizePath);
+      return {
+        canonicalCwd,
+        canonicalExtraRoots,
+        poolKey: buildAcpWorkspacePoolKey(canonicalCwd, canonicalExtraRoots),
+      };
+    });
+
+    const prewarmWorkspace: AntigravityPrewarmHandler = Effect.fn(
+      "AntigravityDriver.prewarmWorkspace",
+    )(
+      function* (prewarmInput) {
+        if (!enabled) return false;
+        const snapshot = yield* provider.snapshot.getSnapshot;
+        if (snapshot.auth.status !== "authenticated") return false;
+        yield* ensureA4AntigravityRuntimeLoaded(undefined);
+        const hooks = buildA4AntigravityFlavorHooks({ profileDirectory });
+        if (hooks.multiplexSessions !== true) return false;
+
+        if (prewarmInput.scratch === true) {
+          return false;
+        }
+
+        if (prewarmInput.cwd === undefined || prewarmInput.cwd.trim().length === 0) {
+          return false;
+        }
+        const { canonicalCwd, poolKey } = yield* canonicalizeTopology(
+          prewarmInput.cwd,
+          prewarmInput.extraRoots,
+        );
+        if (sharedProcessPool.hasWarmDaemon(poolKey)) {
+          return false;
+        }
+        const sharedLogFile = path.join(
+          profileDirectory,
+          "antigravity-acp",
+          "log",
+          `acp-server-t3-${yield* random.uuidV4()}.log`,
+        );
+        const { spawn } = yield* prepareSpawn(
+          canonicalCwd,
+          stripSharedThreadEnvironment(),
+          sharedLogFile,
+        ).pipe(Effect.provideService(Scope.Scope, driverScope));
+        sharedDaemonLogFiles.set(poolKey, sharedLogFile);
+        return yield* sharedProcessPool.prewarm(
+          {
+            spawn,
+            poolKey,
+            transformStdout: makeAntigravityStdoutTransform({}),
+            transformSessionUpdate: normalizeAntigravitySessionUpdate,
+          },
+          (lease) =>
+            Effect.gen(function* () {
+              const init = yield* lease.client.agent.initialize({
+                protocolVersion: 1,
+                clientCapabilities: {
+                  fs: { readTextFile: true, writeTextFile: false },
+                  terminal: false,
+                  elicitation: { form: {} },
+                },
+                clientInfo: { name: "t3-code", version: "0.0.0" },
+              });
+              if (
+                auth.authMethod !== undefined &&
+                init.authMethods?.some((method) => method.id === auth.authMethod) === true
+              ) {
+                yield* lease.client.agent.authenticate({ methodId: auth.authMethod });
+              }
+            }),
+        );
+      },
+      Effect.orElseSucceed(() => false),
+    );
+
+    liveAntigravityPrewarmHandlers.set(instanceId, prewarmWorkspace);
+    yield* Scope.addFinalizer(
+      driverScope,
+      Effect.sync(() => {
+        if (liveAntigravityPrewarmHandlers.get(instanceId) === prewarmWorkspace) {
+          liveAntigravityPrewarmHandlers.delete(instanceId);
+        }
+      }),
+    );
+
     const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
       input: AntigravityAdapterRuntimeInput,
     ): Effect.fn.Return<
@@ -763,22 +914,80 @@ export const AntigravityDriver: ProviderDriver<
       Scope.Scope
     > {
       // `buildAntigravityAcpSpawnInput` sets `extendEnv: false`, so thread variables only reach the
-      // agent's shell through `baseEnv`.
-      const { processEnvironment: threadEnvironment, profileMcpLogFile, ...runtimeInput } = input;
-      const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
-        runtimeInput.cwd,
-        threadEnvironment === undefined
-          ? processEnvironment
-          : { ...processEnvironment, ...threadEnvironment },
+      // agent's shell through `baseEnv`. Shared daemons strip per-thread credentials and IDs.
+      const {
+        processEnvironment: threadEnvironment,
         profileMcpLogFile,
+        multiplex,
+        onDaemonSpawned,
+        ...runtimeInput
+      } = input;
+      const useSharedDaemon = multiplex === true && runtimeInput.onAuthorizationUrl === undefined;
+      const topology = useSharedDaemon
+        ? yield* canonicalizeTopology(runtimeInput.cwd, runtimeInput.extraRoots)
+        : undefined;
+      const sharedBaseEnvironment = useSharedDaemon
+        ? stripSharedThreadEnvironment()
+        : threadEnvironment === undefined
+          ? processEnvironment
+          : { ...processEnvironment, ...threadEnvironment };
+      const warmDaemonLogFile =
+        topology !== undefined && sharedProcessPool.hasWarmDaemon(topology.poolKey)
+          ? sharedDaemonLogFiles.get(topology.poolKey)
+          : undefined;
+      const effectiveLogFile = warmDaemonLogFile ?? profileMcpLogFile;
+      if (
+        topology !== undefined &&
+        warmDaemonLogFile === undefined &&
+        effectiveLogFile !== undefined
+      ) {
+        sharedDaemonLogFiles.set(topology.poolKey, effectiveLogFile);
+      }
+      const { executable, spawn, profileMcpNames } = yield* prepareSpawn(
+        topology !== undefined ? topology.canonicalCwd : runtimeInput.cwd,
+        sharedBaseEnvironment,
+        effectiveLogFile,
       );
       const { makeAntigravityAcpRuntime } = yield* loadAcpSupport;
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
+        ...(topology === undefined
+          ? {}
+          : {
+              cwd: topology.canonicalCwd,
+              ...(topology.canonicalExtraRoots.length === 0
+                ? {}
+                : { extraRoots: topology.canonicalExtraRoots }),
+            }),
         authMethod: auth.authMethod,
         childProcessSpawner: spawner,
         spawn,
         profileMcpNames,
+        ...(useSharedDaemon && topology !== undefined
+          ? {
+              sharedClient: (leaseOptions) =>
+                sharedProcessPool
+                  .lease(
+                    {
+                      spawn,
+                      poolKey: topology.poolKey,
+                      transformStdout: makeAntigravityStdoutTransform({}),
+                      transformSessionUpdate: normalizeAntigravitySessionUpdate,
+                    },
+                    leaseOptions,
+                  )
+                  .pipe(
+                    Effect.tap((lease) =>
+                      Effect.sync(() => {
+                        onDaemonSpawned?.(
+                          lease.spawnedAt,
+                          sharedDaemonLogFiles.get(topology.poolKey) ?? effectiveLogFile,
+                        );
+                      }),
+                    ),
+                  ),
+            }
+          : {}),
       }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
       const startCompatible = Effect.fn("AntigravityDriver.startCompatible")(function* () {
         // A launcher can select a different runtime based on the thread's environment.

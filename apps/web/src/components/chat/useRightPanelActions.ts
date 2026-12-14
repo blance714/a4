@@ -5,6 +5,7 @@ import type { ToolCallDiffTarget } from "../../diffPanelStore";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { formatFilePathForClipboard } from "@t3tools/client-runtime/media-actions";
 import { resolveWorkspaceFilePath } from "@t3tools/shared/path";
+import type { A4ActivePluginPanelInfo } from "~/a4Plugins/types";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
 import {
@@ -202,6 +203,16 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     useRightPanelStore.getState().open(activeThreadRef, "device");
   };
   const addDeviceSurfaceStable = useStableCallback(addDeviceSurface);
+  const openA4PanelSurface = (panel: A4ActivePluginPanelInfo) => {
+    if (!activeThreadRef) return;
+    useRightPanelStore.getState().openA4Panel(activeThreadRef, {
+      pluginId: panel.pluginId,
+      panelId: panel.panelId,
+      title: panel.title,
+      ...(panel.icon === undefined ? {} : { icon: panel.icon }),
+    });
+  };
+  const openA4PanelSurfaceStable = useStableCallback(openA4PanelSurface);
   const openFileSurface = (relativePath: string, tabMode?: FileTabMode) => {
     if (!activeThreadRef || !activeProject) return;
     useRightPanelStore.getState().openFile(activeThreadRef, relativePath, undefined, tabMode);
@@ -379,6 +390,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   return {
     shortcuts,
     activateRightPanelSurfaceStable,
+    openA4PanelSurfaceStable,
     addDeviceSurfaceStable,
     addDiffSurfaceStable,
     addFilesSurfaceStable,

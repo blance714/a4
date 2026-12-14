@@ -1,0 +1,14 @@
+{
+  "name": "@a4/ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    },
+    "./tsconfig.plugin.json": "./tsconfig.plugin.json"
+  }
+}

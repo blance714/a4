@@ -33,6 +33,7 @@ const RIGHT_PANEL_KINDS = [
   "thread",
   "linked-thread",
   "workflow-run",
+  "a4-panel",
 ] as const;
 export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
@@ -60,6 +61,14 @@ export type RightPanelSurface =
       splitDirection?: "horizontal" | "vertical";
     }
   | { id: "diff"; kind: "diff" }
+  | {
+      id: `a4-panel:${string}:${string}`;
+      kind: "a4-panel";
+      pluginId: string;
+      panelId: string;
+      title: string;
+      icon?: string;
+    }
   | {
       id: "files";
       kind: "files";
@@ -213,8 +222,24 @@ interface RightPanelStoreState {
     ref: ScopedThreadRef,
     kind: Exclude<
       RightPanelKind,
-      "file" | "terminal" | "pull-request" | "issue" | "thread" | "linked-thread" | "workflow-run"
+      | "file"
+      | "terminal"
+      | "pull-request"
+      | "issue"
+      | "thread"
+      | "linked-thread"
+      | "workflow-run"
+      | "a4-panel"
     >,
+  ) => void;
+  openA4Panel: (
+    ref: ScopedThreadRef,
+    panel: {
+      readonly pluginId: string;
+      readonly panelId: string;
+      readonly title: string;
+      readonly icon?: string;
+    },
   ) => void;
   /** Opens a side chat or subagent of `ref`'s environment as a tab; `ref` itself has no tab. */
   openThread: (ref: ScopedThreadRef, threadId: ThreadId) => void;
@@ -350,6 +375,7 @@ const singletonSurface = (
     | "thread"
     | "linked-thread"
     | "workflow-run"
+    | "a4-panel"
   >,
 ): RightPanelSurface => {
   switch (kind) {
@@ -791,12 +817,43 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                 ? validThreadState.surfaces.flatMap<RightPanelSurface>((surface) => {
                     if (!surface || typeof surface !== "object") return [];
                     const kind = (surface as { kind?: string }).kind;
+                    if (kind === "context") {
+                      const migrated: RightPanelSurface = {
+                        id: "a4-panel:a4-context-inspector:context",
+                        kind: "a4-panel",
+                        pluginId: "a4-context-inspector",
+                        panelId: "context",
+                        title: m(msg("Context")),
+                        icon: "layers",
+                      };
+                      renamedSurfaceIds.set((surface as { id?: unknown }).id, migrated.id);
+                      return [migrated];
+                    }
                     if (kind === "thread" || kind === "side-chat") {
                       const decoded = decodeThreadSurface(surface);
                       return decoded === null ? [] : [decoded];
                     }
                     // Also drops kinds this build does not know, such as one a newer build saved.
                     if (!(RIGHT_PANEL_KINDS as ReadonlyArray<unknown>).includes(kind)) return [];
+                    if (surface.kind === "a4-panel") {
+                      if (
+                        typeof surface.pluginId !== "string" ||
+                        typeof surface.panelId !== "string" ||
+                        typeof surface.title !== "string"
+                      ) {
+                        return [];
+                      }
+                      return [
+                        {
+                          id: `a4-panel:${surface.pluginId}:${surface.panelId}`,
+                          kind: "a4-panel",
+                          pluginId: surface.pluginId,
+                          panelId: surface.panelId,
+                          title: surface.title,
+                          ...(typeof surface.icon === "string" ? { icon: surface.icon } : {}),
+                        },
+                      ];
+                    }
                     if (surface.kind === "linked-thread") {
                       const decoded = decodeLinkedThreadSurface(surface);
                       return decoded === null ? [] : [decoded];
@@ -1127,6 +1184,19 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             }
             return upsertSurface(current, singletonSurface(kind));
           }),
+        ),
+      openA4Panel: (ref, panel) =>
+        set((state) =>
+          userAction(state, scopedThreadKey(ref), (current) =>
+            upsertSurface(current, {
+              id: `a4-panel:${panel.pluginId}:${panel.panelId}`,
+              kind: "a4-panel",
+              pluginId: panel.pluginId,
+              panelId: panel.panelId,
+              title: panel.title,
+              ...(panel.icon === undefined ? {} : { icon: panel.icon }),
+            }),
+          ),
         ),
       openDevice: (ref, target, automatic = false) =>
         set((state) =>

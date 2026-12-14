@@ -1,5 +1,6 @@
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
+  type OrchestrationV2ProviderCapabilities,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderSetupError,
@@ -18,6 +19,11 @@ import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
+import {
+  buildA4AntigravityFlavorHooks,
+  ensureA4AntigravityRuntimeLoaded,
+} from "../../a4Plugins/AntigravityFlavorBridge.ts";
+import type { A4PluginRuntime } from "../../a4Plugins/PluginLoader.ts";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
@@ -89,6 +95,87 @@ const ANTIGRAVITY_PROMPT_ACTIVITY: ReadonlySet<string> = new Set([
   "tool_call_update",
   "plan",
 ]);
+const ANTIGRAVITY_STEP_MESSAGE_ID = /^step-\d+$/;
+
+const AntigravityProviderCapabilitiesV2 = {
+  ...AntigravityProviderCapabilities,
+  threads: {
+    ...AntigravityProviderCapabilities.threads,
+    canForkThread: true,
+    canForkFromTurn: true,
+  },
+  checkpointing: {
+    ...AntigravityProviderCapabilities.checkpointing,
+    providerCanRollbackConversation: true,
+  },
+} satisfies OrchestrationV2ProviderCapabilities;
+
+function extractAntigravityStepMessageId(
+  notification: Parameters<NonNullable<AcpAdapterFlavor["forkFromTurn"]>["nativeTurnId"]>[0],
+): string | undefined {
+  const { update } = notification;
+  if (
+    update.sessionUpdate !== "agent_message_chunk" &&
+    update.sessionUpdate !== "agent_thought_chunk"
+  ) {
+    return undefined;
+  }
+  const messageId = update.messageId;
+  return typeof messageId === "string" && ANTIGRAVITY_STEP_MESSAGE_ID.test(messageId)
+    ? messageId
+    : undefined;
+}
+
+function resolveHistoricalAntigravityTurnStepId(input: {
+  readonly fileSystem: FileSystem.FileSystem;
+  readonly path: Path.Path;
+  readonly profileDirectory: string;
+  readonly sessionId: string;
+  readonly beforeMs: number;
+}): Effect.Effect<string | undefined> {
+  const transcriptPath = input.path.join(
+    input.profileDirectory,
+    "antigravity-acp",
+    "brain",
+    input.sessionId,
+    ".system_generated",
+    "logs",
+    "transcript.jsonl",
+  );
+  return input.fileSystem.readFileString(transcriptPath).pipe(
+    Effect.map((raw) => {
+      let bestStepIndex: number | undefined;
+      for (const line of raw.split("\n")) {
+        const trimmed = line.trim();
+        if (trimmed.length === 0) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as {
+            readonly step_index?: unknown;
+            readonly type?: unknown;
+            readonly created_at?: unknown;
+          };
+          if (
+            parsed.type !== "PLANNER_RESPONSE" ||
+            typeof parsed.step_index !== "number" ||
+            !Number.isInteger(parsed.step_index) ||
+            parsed.step_index < 0 ||
+            typeof parsed.created_at !== "string"
+          ) {
+            continue;
+          }
+          const createdMs = Date.parse(parsed.created_at);
+          if (Number.isFinite(createdMs) && createdMs < input.beforeMs) {
+            bestStepIndex = parsed.step_index;
+          }
+        } catch {
+          continue;
+        }
+      }
+      return bestStepIndex === undefined ? undefined : `step-${bestStepIndex}`;
+    }),
+    Effect.orElseSucceed(() => undefined),
+  );
+}
 
 /** Thread variables reach the driver here; `makeAntigravityAcpRuntime` never reads them. */
 export type AntigravityAdapterRuntimeInput = Omit<
@@ -97,6 +184,8 @@ export type AntigravityAdapterRuntimeInput = Omit<
 > & {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly profileMcpLogFile?: string;
+  readonly multiplex?: boolean;
+  readonly onDaemonSpawned?: (spawnedAt: number, logFile?: string) => void;
 };
 
 export interface AntigravityAdapterOptions {
@@ -122,6 +211,8 @@ export interface AntigravityAdapterOptions {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapter>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  readonly pluginRuntime?: A4PluginRuntime;
+  readonly multiplexSessions?: boolean;
 }
 
 /**
@@ -165,6 +256,15 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterOptions & AntigravityFlavorServices,
 ): AcpAdapterFlavor {
   const { profileDirectory } = options;
+  const a4Hooks =
+    profileDirectory === undefined
+      ? undefined
+      : buildA4AntigravityFlavorHooks({
+          profileDirectory,
+          ...(options.pluginRuntime === undefined ? {} : { pluginRuntime: options.pluginRuntime }),
+        });
+  const multiplexEnabled = options.multiplexSessions ?? a4Hooks?.multiplexSessions === true;
+  const verifiedDaemonSpawnedAts = new Set<number>();
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
@@ -182,7 +282,9 @@ export function makeAntigravityAcpAdapterFlavor(
               "log",
               `acp-server-t3-${yield* options.random.uuidV4()}.log`,
             );
-      let profileMcpChecked = false;
+      let effectiveLogFile = profileMcpLogFile;
+      let effectiveSpawnedAt: number | undefined;
+      let profileMcpChecked = profileDirectory === undefined;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
       const runtime = yield* options
         .withProcess(
@@ -190,6 +292,16 @@ export function makeAntigravityAcpAdapterFlavor(
           options.makeRuntime({
             ...input,
             ...(profileMcpLogFile === undefined ? {} : { profileMcpLogFile }),
+            ...(multiplexEnabled ? { multiplex: true } : {}),
+            onDaemonSpawned: (daemonSpawnedAt, daemonLogFile) => {
+              effectiveSpawnedAt = daemonSpawnedAt;
+              if (daemonLogFile !== undefined) {
+                effectiveLogFile = daemonLogFile;
+              }
+              if (verifiedDaemonSpawnedAts.has(daemonSpawnedAt)) {
+                profileMcpChecked = true;
+              }
+            },
             clientFileReads: true,
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
             eagerMcpServers: ["t3-code"],
@@ -267,7 +379,8 @@ export function makeAntigravityAcpAdapterFlavor(
                 stopProfileMcpWait = stopped;
                 const ready = yield* waitForAntigravityProfileMcpServers(
                   profileDirectory,
-                  profileMcpLogFile,
+                  effectiveLogFile ?? profileMcpLogFile,
+                  effectiveSpawnedAt,
                 ).pipe(
                   Effect.provideService(FileSystem.FileSystem, options.fileSystem),
                   Effect.provideService(Path.Path, options.path),
@@ -281,6 +394,9 @@ export function makeAntigravityAcpAdapterFlavor(
                   return undefined;
                 }
                 profileMcpChecked = true;
+                if (effectiveSpawnedAt !== undefined) {
+                  verifiedDaemonSpawnedAts.add(effectiveSpawnedAt);
+                }
               }
               reads.reset();
               const first = startupDone ? undefined : yield* Deferred.make<void>();
@@ -375,7 +491,10 @@ export function makeAntigravityAcpAdapterFlavor(
   return {
     driver: ANTIGRAVITY_PROVIDER,
     runtimeHarness: "Antigravity",
-    capabilities: AntigravityProviderCapabilities,
+    capabilities: AntigravityProviderCapabilitiesV2,
+    // ACP's session/close carries implicit session/cancel semantics, which causes agy to write a
+    // synthetic "stopped due to user force cancellation" system notice into the conversation DB.
+    closeSessionOnIdleRelease: false,
     supportsNativeGoals: options.supportsNativeGoals ?? Effect.succeed(false),
     // Agents that advertise HTTP MCP skip the stdio bridge process; others keep stdio.
     mcpOverHttp: true,
@@ -423,6 +542,35 @@ export function makeAntigravityAcpAdapterFlavor(
     // `agy acp` reads a prompt sent mid-turn as a steer; cancel-and-restart killed its subagents.
     steersWithPrompt: antigravitySteersWithPrompt,
     promptSteerBoundary: createAntigravityPromptSteerBoundary,
+    forkFromTurn: {
+      supported: (initializeResult) =>
+        initializeResult.agentCapabilities?.sessionCapabilities?.fork != null,
+      nativeTurnId: extractAntigravityStepMessageId,
+      forkMeta: (nativeTurnId) => ({
+        jetbrains: {
+          air: {
+            fork: {
+              version: 1,
+              messageId: nativeTurnId,
+            },
+          },
+        },
+      }),
+      pickLatest: true,
+      rollbackViaFork: true,
+      ...(profileDirectory === undefined
+        ? {}
+        : {
+            resolveHistoricalTurnId: ({ sessionId, beforeMs }) =>
+              resolveHistoricalAntigravityTurnStepId({
+                fileSystem: options.fileSystem,
+                path: options.path,
+                profileDirectory,
+                sessionId,
+                beforeMs,
+              }),
+          }),
+    },
     ...(options.onSessionEvent === undefined ? {} : { onSessionEvent: options.onSessionEvent }),
     applyModelSelection: Effect.fn("AntigravityAdapter.applyModelSelection")(function* ({
       runtime,
@@ -527,6 +675,12 @@ export function makeAntigravityAcpAdapterFlavor(
             }),
           executedModel: (sessionId: string) =>
             readAntigravityExecutedModel({ profileDirectory, sessionId }),
+          ...(a4Hooks === undefined
+            ? {}
+            : (() => {
+                const { multiplexSessions: _multiplex, ...flavorHooks } = a4Hooks;
+                return flavorHooks;
+              })()),
         }),
   };
 }
@@ -534,6 +688,7 @@ export function makeAntigravityAcpAdapterFlavor(
 export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(function* (
   options: AntigravityAdapterOptions,
 ) {
+  yield* ensureA4AntigravityRuntimeLoaded(options.pluginRuntime);
   const services: AntigravityFlavorServices = {
     random: yield* SecureRandom.SecureRandom,
     fileSystem: yield* FileSystem.FileSystem,

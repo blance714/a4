@@ -15,6 +15,7 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopConfig from "./DesktopConfig.ts";
 import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
 import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
+import { isA4ReleaseVersion } from "@t3tools/shared/cliRelease";
 import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
 import { CLIENT_SETTINGS_FILE_NAME } from "@t3tools/shared/clientSettingsFile";
 import type { OtlpProtocol } from "@t3tools/shared/observability";
@@ -90,6 +91,7 @@ export class DesktopEnvironment extends Context.Service<
 >()("@t3tools/desktop/app/DesktopEnvironment") {}
 
 const APP_BASE_NAME = "T3 Code";
+const A4_APP_BASE_NAME = "A4";
 
 function resolveDesktopAppStageLabel(input: {
   readonly isDevelopment: boolean;
@@ -107,6 +109,17 @@ export function resolveDesktopAppBranding(input: {
   readonly appVersion: string;
 }): DesktopAppBranding {
   const stageLabel = resolveDesktopAppStageLabel(input);
+  if (isA4ReleaseVersion(input.appVersion)) {
+    const displayName =
+      input.isDevelopment || stageLabel === "Nightly"
+        ? `${A4_APP_BASE_NAME} (${stageLabel})`
+        : A4_APP_BASE_NAME;
+    return {
+      baseName: A4_APP_BASE_NAME,
+      stageLabel,
+      displayName,
+    };
+  }
   return {
     baseName: APP_BASE_NAME,
     stageLabel,
@@ -236,9 +249,12 @@ const make = Effect.fn("desktop.environment.make")(function* (
     otlpProtocol: config.otlpProtocol,
     branding,
     displayName,
-    appUserModelId: Option.getOrElse(config.appUserModelIdOverride, () =>
-      isDevelopment ? "com.t3tools.t3code.dev" : "com.t3tools.t3code",
-    ),
+    appUserModelId: Option.getOrElse(config.appUserModelIdOverride, () => {
+      const baseId = isA4ReleaseVersion(input.appVersion)
+        ? "com.blance714.a4"
+        : "com.t3tools.t3code";
+      return isDevelopment ? `${baseId}.dev` : baseId;
+    }),
     linuxDesktopEntryName: resolveLinuxDesktopEntryName(isDevelopment),
     linuxApplicationsDir,
     desktopLauncherPath: config.desktopLauncherPath,

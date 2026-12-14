@@ -199,6 +199,13 @@ export interface AcpSessionRuntimeOptions {
   readonly onUndecodableNotification?: EffectAcpClient.AcpClientOptions["onUndecodableNotification"];
   /** Unadvertised model IDs accepted by the config option; the agent validates them. */
   readonly customModels?: ReadonlyArray<string>;
+  readonly sharedClient?: (
+    leaseOptions: import("./AcpSharedProcess.ts").AcpSharedClientLeaseRequest,
+  ) => Effect.Effect<
+    import("./AcpSharedProcess.ts").AcpSharedClientLease,
+    EffectAcpErrors.AcpError,
+    Scope.Scope
+  >;
 }
 
 export interface AcpSessionRequestLogEvent {
@@ -1382,333 +1389,386 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ),
     );
 
-  const spawnCommand =
-    options.spawn.shell === false
-      ? { command: options.spawn.command, args: options.spawn.args, shell: false }
-      : yield* resolveSpawnCommand(options.spawn.command, options.spawn.args, {
-          ...(options.spawn.env ? { env: options.spawn.env } : {}),
-          extendEnv: spawnExtendsEnv(options.spawn),
-        });
-  const commandLookupEnv = spawnExtendsEnv(options.spawn)
-    ? { ...process.env, ...options.spawn.env }
-    : (options.spawn.env ?? {});
-  const linuxCgroupLease =
-    options.ownDescendantProcessGroups === true && options.processGroupPlatform === "linux"
-      ? yield* Effect.sync(() => {
-          try {
-            if (options.linuxCgroupController === null) return undefined;
-            return (options.linuxCgroupController ?? makeLinuxCgroupController()).create();
-          } catch {
-            return undefined;
-          }
-        })
-      : undefined;
-  // This is lifecycle containment for inherited provider work. It is not a
-  // security boundary against a provider that can modify its delegated cgroup.
-  if (linuxCgroupLease !== undefined) {
-    yield* Scope.addFinalizer(
-      runtimeScope,
-      Effect.uninterruptible(terminateLinuxCgroupLease(linuxCgroupLease)).pipe(
-        Effect.ignoreCause({ log: true }),
-      ),
-    );
-  }
-  let containedTargetCommand = spawnCommand.command;
-  if (linuxCgroupLease !== undefined && !NodePath.isAbsolute(spawnCommand.command)) {
-    const resolved = resolveLinuxCgroupTargetCommand(
-      spawnCommand.command,
-      options.spawn.cwd ?? options.cwd,
-      commandLookupEnv,
-    );
-    if (resolved === undefined) {
-      return yield* new EffectAcpErrors.AcpSpawnError({
-        command: options.spawn.command,
-        cause: new Error("Contained ACP command was not found on PATH"),
-      });
-    }
-    containedTargetCommand = resolved;
-  }
-  const agentScope = yield* AgentScope;
-  const scopedLaunch =
-    linuxCgroupLease !== undefined
-      ? undefined
-      : yield* agentScope.wrap({
-          command: spawnCommand.command,
-          args: spawnCommand.args,
-          name: "acp",
-          threadId: yield* AgentScopeThreadId,
-          env: commandLookupEnv,
-        });
-  // A shell launch (a Windows .cmd) keeps its command line; its scope can only hold it once it runs.
-  const scopedSpawnCommand =
-    scopedLaunch === undefined || spawnCommand.shell
-      ? spawnCommand
-      : { ...scopedLaunch, shell: false };
-  // Finalizers run in reverse order: reap detached work after terminating the agent.
-  const scopeUnit = scopedLaunch?.unit;
-  const stopScope =
-    scopeUnit === undefined ? Effect.void : yield* Effect.cached(agentScope.stop(scopeUnit));
-  yield* Scope.addFinalizer(runtimeScope, stopScope);
-  const containedSpawnCommand =
-    linuxCgroupLease === undefined
-      ? scopedSpawnCommand
-      : {
-          ...wrapCommandForLinuxCgroup(linuxCgroupLease, containedTargetCommand, spawnCommand.args),
-          shell: false,
-        };
-  const spawnEnvironment =
-    linuxCgroupLease === undefined
-      ? options.spawn.env
-      : {
-          ...options.spawn.env,
-          ELECTRON_RUN_AS_NODE: "1",
-          T3_ACP_CGROUP_WRAPPER: "1",
-        };
-  const child = yield* spawner
-    .spawn(
-      ChildProcess.make(containedSpawnCommand.command, containedSpawnCommand.args, {
-        ...(options.spawn.cwd ? { cwd: options.spawn.cwd } : {}),
-        ...(spawnEnvironment ? { env: spawnEnvironment } : {}),
-        extendEnv: spawnExtendsEnv(options.spawn),
-        // Windows `detached` gives the child its own console, which breaks stdio pipes through
-        // `.cmd` shims; taskkill /T cleans up the tree there without it.
-        ...(options.ownDetachedProcessGroup === undefined
-          ? {}
-          : { detached: options.ownDetachedProcessGroup && hostPlatform !== "win32" }),
-        shell: containedSpawnCommand.shell,
-        // Without it, closing the runtime waits forever on an agent that ignores SIGTERM.
-        forceKillAfter: "5 seconds",
-      }),
-    )
-    .pipe(
-      Effect.provideService(Scope.Scope, runtimeScope),
-      Effect.mapError(
-        (cause) =>
-          new EffectAcpErrors.AcpSpawnError({
-            command: options.spawn.command,
-            cause,
-          }),
-      ),
-    );
-
-  yield* trackAgentProcess(agentScope, runtimeScope, child.pid, "acp", yield* AgentScopeThreadId);
-  // Detached children can keep stdout open, delaying protocol termination.
-  if (scopeUnit !== undefined) {
-    yield* agentScope.hold(scopeUnit, child.pid);
-    yield* child.exitCode.pipe(
-      Effect.matchEffect({ onFailure: () => stopScope, onSuccess: () => stopScope }),
-      Effect.forkIn(runtimeScope),
-    );
-  }
-
-  const posixOwnershipLedger = new Map<string, AcpOwnedPosixProcess>();
-  const posixOwnershipFrontier = new Map<number, AcpOwnedPosixProcess>();
-  const posixOwnershipChildQueues = new Map<number, Array<number>>();
-  const posixOwnershipRoot: AcpPosixOwnershipRoot = { value: undefined };
-  const posixController =
-    options.ownDescendantProcessGroups === true
-      ? yield* Effect.try({
-          try: () => {
-            if (options.posixProcessTreeController !== undefined) {
-              return options.posixProcessTreeController;
-            }
-            if (options.processGroupPlatform === undefined) {
-              throw new AcpProcessGroupTerminationError({
-                detail: "POSIX ACP descendant ownership requires a supported host platform",
-              });
-            }
-            return makePosixProcessTreeController(options.processGroupPlatform);
-          },
-          catch: (cause) =>
-            new EffectAcpErrors.AcpSpawnError({ command: options.spawn.command, cause }),
-        })
-      : undefined;
-  if (posixController !== undefined) {
-    const observeOwnership = () =>
-      observePosixOwnershipLedger({
-        childQueues: posixOwnershipChildQueues,
-        controller: posixController,
-        frontier: posixOwnershipFrontier,
-        ledger: posixOwnershipLedger,
-        root: posixOwnershipRoot,
-        rootPid: Number(child.pid),
-      });
-    yield* Effect.try({
-      try: observeOwnership,
-      catch: (cause) =>
-        new EffectAcpErrors.AcpSpawnError({ command: options.spawn.command, cause }),
-    });
-    // Cgroup teardown needs only the root identity captured above.
-    if (linuxCgroupLease === undefined) {
-      yield* observePosixOwnershipLedgerContinuously({
-        childQueues: posixOwnershipChildQueues,
-        controller: posixController,
-        frontier: posixOwnershipFrontier,
-        ledger: posixOwnershipLedger,
-        root: posixOwnershipRoot,
-        rootPid: Number(child.pid),
-      }).pipe(Effect.forkIn(runtimeScope));
-    }
-  }
-
-  const signalOwnedProcessGroup = (signal: NodeJS.Signals) =>
-    Effect.try({
-      try: () => {
-        signalProcessGroup(Number(child.pid), signal);
-        return true;
-      },
-      catch: (cause) =>
-        new AcpProcessGroupTerminationError({
-          cause,
-          detail: `Failed to signal ACP process group ${child.pid} with ${signal}`,
-        }),
-    }).pipe(
-      Effect.catch((error) => {
-        const cause = error.cause as NodeJS.ErrnoException | undefined;
-        return cause?.code === "ESRCH" ? Effect.succeed(false) : Effect.fail(error);
-      }),
-    );
-  const terminateWindowsProcessTree =
-    options.windowsProcessTreeTerminator ??
-    ((pid: number) =>
-      terminateWindowsProcessTreeWithTaskkill(pid).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      ));
-  const terminatePosixProcessTree = Effect.fn("AcpSessionRuntime.terminatePosixProcessTree")(
-    function* (grace: Duration.Input, platformOverride?: NodeJS.Platform) {
-      const platform = platformOverride ?? options.processGroupPlatform;
-      if (platform === undefined || platform === "win32") {
-        return yield* new AcpProcessGroupTerminationError({
-          detail: "POSIX ACP descendant ownership requires a supported host platform",
-        });
-      }
-      const controller = yield* Effect.try({
-        try: () => posixController ?? makePosixProcessTreeController(platform),
-        catch: (cause) =>
-          isAcpProcessGroupTerminationError(cause)
-            ? cause
-            : new AcpProcessGroupTerminationError({
-                cause,
-                detail: `Failed to initialize ACP descendant ownership on ${platform}`,
+  let acp: EffectAcpClient.AcpClient["Service"];
+  let retireTransport: Effect.Effect<void>;
+  let terminateProcessGroup: Effect.Effect<void, AcpProcessGroupTerminationError>;
+  if (options.sharedClient !== undefined) {
+    const lease = yield* options
+      .sharedClient({
+        ...(options.protocolLogging?.logger ? { logger: options.protocolLogging.logger } : {}),
+        ...(options.onIncomingRequest ? { onIncomingRequest: options.onIncomingRequest } : {}),
+        ...(options.onOutgoingResponse ? { onOutgoingResponse: options.onOutgoingResponse } : {}),
+        ...(options.onOutgoingResponseFailure
+          ? { onOutgoingResponseFailure: options.onOutgoingResponseFailure }
+          : {}),
+        ...(options.onUndecodableNotification
+          ? { onUndecodableNotification: options.onUndecodableNotification }
+          : {}),
+        onStderr: (chunk) =>
+          Ref.update(stderrTailRef, (current) => appendAcpStderrTail(current, chunk)).pipe(
+            Effect.andThen(
+              options.onStderr ? options.onStderr(chunk.slice(-maxStderrChunkLength)) : Effect.void,
+            ),
+            Effect.catch((error) =>
+              Effect.gen(function* () {
+                yield* recordTermination(error);
+                yield* Deferred.fail(stderrFailure, error);
+                yield* Scope.close(runtimeScope, Exit.fail(error)).pipe(
+                  Effect.forkDetach,
+                  Effect.asVoid,
+                );
               }),
-      });
-      yield* terminatePosixOwnedProcessTree({
-        controller,
-        grace,
-        ledger: posixOwnershipLedger,
-        root: posixOwnershipRoot,
-        rootPid: Number(child.pid),
-      });
-    },
-  );
-  const terminateOwnedProcessGroupImpl = Effect.gen(function* () {
-    if (options.ownDetachedProcessGroup !== true) return;
-    if (options.processGroupPlatform === undefined) {
-      return yield* new AcpProcessGroupTerminationError({
-        detail: "Detached ACP process-group ownership requires a host platform",
-      });
-    }
-    if (options.processGroupPlatform === "win32") {
-      return yield* terminateWindowsProcessTree(Number(child.pid));
-    }
-    if (linuxCgroupLease !== undefined) {
-      if (posixController !== undefined) {
-        yield* Effect.sync(() =>
-          signalLinuxCgroupRootTerm({
-            controller: posixController,
-            lease: linuxCgroupLease,
-            root: posixOwnershipRoot,
-          }),
-        );
-      }
-      const grace = options.processGroupTerminationGrace ?? "1 second";
-      if (grace !== 0) yield* Effect.sleep(grace);
-      return yield* terminateLinuxCgroupLease(linuxCgroupLease);
-    }
-    if (options.ownDescendantProcessGroups === true) {
-      return yield* terminatePosixProcessTree(options.processGroupTerminationGrace ?? "1 second");
-    }
-    const groupExisted = yield* signalOwnedProcessGroup("SIGTERM");
-    if (!groupExisted) return;
-    const grace = options.processGroupTerminationGrace ?? "1 second";
-    if (grace !== 0) {
-      yield* Effect.sleep(grace);
-    }
-    yield* signalOwnedProcessGroup("SIGKILL");
-  }).pipe(withWallClock);
-  const terminateProcessGroup = yield* Effect.cached(
-    Effect.uninterruptible(terminateOwnedProcessGroupImpl),
-  );
-  if (options.ownDetachedProcessGroup === true) {
-    const forceTerminateOwnedProcessGroup =
-      hostPlatform === "win32"
-        ? terminateWindowsProcessTreeWithTaskkill(Number(child.pid)).pipe(
-            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          )
-        : linuxCgroupLease !== undefined
-          ? terminateLinuxCgroupLease(linuxCgroupLease)
-          : options.ownDescendantProcessGroups === true
-            ? terminatePosixProcessTree(0, hostPlatform)
-            : signalOwnedProcessGroup("SIGKILL").pipe(Effect.asVoid);
+            ),
+          ),
+        onTermination: (error) =>
+          recordTermination(error).pipe(
+            Effect.ensuring(
+              Scope.close(runtimeScope, Exit.fail(error)).pipe(Effect.forkDetach, Effect.asVoid),
+            ),
+          ),
+      })
+      .pipe(Effect.provideService(Scope.Scope, runtimeScope));
     yield* Scope.addFinalizer(
       runtimeScope,
-      Effect.uninterruptible(forceTerminateOwnedProcessGroup).pipe(
-        Effect.ignoreCause({ log: true }),
-      ),
+      Deferred.succeed(stderrDrained, undefined).pipe(Effect.asVoid),
     );
-  }
-  yield* child.stderr.pipe(
-    Stream.decodeText(),
-    Stream.runForEach((chunk) =>
-      Ref.update(stderrTailRef, (current) => appendAcpStderrTail(current, chunk)).pipe(
-        Effect.andThen(
-          options.onStderr ? options.onStderr(chunk.slice(-maxStderrChunkLength)) : Effect.void,
+    acp = lease.client;
+    retireTransport = Scope.close(runtimeScope, Exit.void).pipe(Effect.ignore);
+    terminateProcessGroup = Effect.void;
+  } else {
+    const spawnCommand =
+      options.spawn.shell === false
+        ? { command: options.spawn.command, args: options.spawn.args, shell: false }
+        : yield* resolveSpawnCommand(options.spawn.command, options.spawn.args, {
+            ...(options.spawn.env ? { env: options.spawn.env } : {}),
+            extendEnv: spawnExtendsEnv(options.spawn),
+          });
+    const commandLookupEnv = spawnExtendsEnv(options.spawn)
+      ? { ...process.env, ...options.spawn.env }
+      : (options.spawn.env ?? {});
+    const linuxCgroupLease =
+      options.ownDescendantProcessGroups === true && options.processGroupPlatform === "linux"
+        ? yield* Effect.sync(() => {
+            try {
+              if (options.linuxCgroupController === null) return undefined;
+              return (options.linuxCgroupController ?? makeLinuxCgroupController()).create();
+            } catch {
+              return undefined;
+            }
+          })
+        : undefined;
+    // This is lifecycle containment for inherited provider work. It is not a
+    // security boundary against a provider that can modify its delegated cgroup.
+    if (linuxCgroupLease !== undefined) {
+      yield* Scope.addFinalizer(
+        runtimeScope,
+        Effect.uninterruptible(terminateLinuxCgroupLease(linuxCgroupLease)).pipe(
+          Effect.ignoreCause({ log: true }),
         ),
-        Effect.catch((error) =>
-          Effect.gen(function* () {
-            yield* recordTermination(error);
-            yield* Deferred.fail(stderrFailure, error);
-            yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
-          }),
+      );
+    }
+    let containedTargetCommand = spawnCommand.command;
+    if (linuxCgroupLease !== undefined && !NodePath.isAbsolute(spawnCommand.command)) {
+      const resolved = resolveLinuxCgroupTargetCommand(
+        spawnCommand.command,
+        options.spawn.cwd ?? options.cwd,
+        commandLookupEnv,
+      );
+      if (resolved === undefined) {
+        return yield* new EffectAcpErrors.AcpSpawnError({
+          command: options.spawn.command,
+          cause: new Error("Contained ACP command was not found on PATH"),
+        });
+      }
+      containedTargetCommand = resolved;
+    }
+    const agentScope = yield* AgentScope;
+    const scopedLaunch =
+      linuxCgroupLease !== undefined
+        ? undefined
+        : yield* agentScope.wrap({
+            command: spawnCommand.command,
+            args: spawnCommand.args,
+            name: "acp",
+            threadId: yield* AgentScopeThreadId,
+            env: commandLookupEnv,
+          });
+    // A shell launch (a Windows .cmd) keeps its command line; its scope can only hold it once it runs.
+    const scopedSpawnCommand =
+      scopedLaunch === undefined || spawnCommand.shell
+        ? spawnCommand
+        : { ...scopedLaunch, shell: false };
+    // Finalizers run in reverse order: reap detached work after terminating the agent.
+    const scopeUnit = scopedLaunch?.unit;
+    const stopScope =
+      scopeUnit === undefined ? Effect.void : yield* Effect.cached(agentScope.stop(scopeUnit));
+    yield* Scope.addFinalizer(runtimeScope, stopScope);
+    const containedSpawnCommand =
+      linuxCgroupLease === undefined
+        ? scopedSpawnCommand
+        : {
+            ...wrapCommandForLinuxCgroup(
+              linuxCgroupLease,
+              containedTargetCommand,
+              spawnCommand.args,
+            ),
+            shell: false,
+          };
+    const spawnEnvironment =
+      linuxCgroupLease === undefined
+        ? options.spawn.env
+        : {
+            ...options.spawn.env,
+            ELECTRON_RUN_AS_NODE: "1",
+            T3_ACP_CGROUP_WRAPPER: "1",
+          };
+    const child = yield* spawner
+      .spawn(
+        ChildProcess.make(containedSpawnCommand.command, containedSpawnCommand.args, {
+          ...(options.spawn.cwd ? { cwd: options.spawn.cwd } : {}),
+          ...(spawnEnvironment ? { env: spawnEnvironment } : {}),
+          extendEnv: spawnExtendsEnv(options.spawn),
+          // Windows `detached` gives the child its own console, which breaks stdio pipes through
+          // `.cmd` shims; taskkill /T cleans up the tree there without it.
+          ...(options.ownDetachedProcessGroup === undefined
+            ? {}
+            : { detached: options.ownDetachedProcessGroup && hostPlatform !== "win32" }),
+          shell: containedSpawnCommand.shell,
+          // Without it, closing the runtime waits forever on an agent that ignores SIGTERM.
+          forceKillAfter: "5 seconds",
+        }),
+      )
+      .pipe(
+        Effect.provideService(Scope.Scope, runtimeScope),
+        Effect.mapError(
+          (cause) =>
+            new EffectAcpErrors.AcpSpawnError({
+              command: options.spawn.command,
+              cause,
+            }),
         ),
-      ),
-    ),
-    Effect.ensuring(Deferred.succeed(stderrDrained, undefined)),
-    Effect.ignore,
-    Effect.forkIn(runtimeScope),
-  );
+      );
 
-  const acpContext = yield* Layer.build(
-    EffectAcpClient.layerChildProcess(child, {
-      ...(options.transformStdout ? { transformStdout: options.transformStdout } : {}),
-      ...(options.transformSessionUpdate
-        ? { transformSessionUpdate: options.transformSessionUpdate }
-        : {}),
-      ...(options.protocolLogging?.logIncoming !== undefined
-        ? { logIncoming: options.protocolLogging.logIncoming }
-        : {}),
-      ...(options.protocolLogging?.logOutgoing !== undefined
-        ? { logOutgoing: options.protocolLogging.logOutgoing }
-        : {}),
-      ...(options.protocolLogging?.logger ? { logger: options.protocolLogging.logger } : {}),
-      ...(options.onIncomingRequest ? { onIncomingRequest: options.onIncomingRequest } : {}),
-      onTermination: (error) =>
-        recordTermination(error).pipe(
-          Effect.ensuring(
-            Scope.close(runtimeScope, Exit.fail(error)).pipe(Effect.forkDetach, Effect.asVoid),
+    yield* trackAgentProcess(agentScope, runtimeScope, child.pid, "acp", yield* AgentScopeThreadId);
+    // Detached children can keep stdout open, delaying protocol termination.
+    if (scopeUnit !== undefined) {
+      yield* agentScope.hold(scopeUnit, child.pid);
+      yield* child.exitCode.pipe(
+        Effect.matchEffect({ onFailure: () => stopScope, onSuccess: () => stopScope }),
+        Effect.forkIn(runtimeScope),
+      );
+    }
+
+    const posixOwnershipLedger = new Map<string, AcpOwnedPosixProcess>();
+    const posixOwnershipFrontier = new Map<number, AcpOwnedPosixProcess>();
+    const posixOwnershipChildQueues = new Map<number, Array<number>>();
+    const posixOwnershipRoot: AcpPosixOwnershipRoot = { value: undefined };
+    const posixController =
+      options.ownDescendantProcessGroups === true
+        ? yield* Effect.try({
+            try: () => {
+              if (options.posixProcessTreeController !== undefined) {
+                return options.posixProcessTreeController;
+              }
+              if (options.processGroupPlatform === undefined) {
+                throw new AcpProcessGroupTerminationError({
+                  detail: "POSIX ACP descendant ownership requires a supported host platform",
+                });
+              }
+              return makePosixProcessTreeController(options.processGroupPlatform);
+            },
+            catch: (cause) =>
+              new EffectAcpErrors.AcpSpawnError({ command: options.spawn.command, cause }),
+          })
+        : undefined;
+    if (posixController !== undefined) {
+      const observeOwnership = () =>
+        observePosixOwnershipLedger({
+          childQueues: posixOwnershipChildQueues,
+          controller: posixController,
+          frontier: posixOwnershipFrontier,
+          ledger: posixOwnershipLedger,
+          root: posixOwnershipRoot,
+          rootPid: Number(child.pid),
+        });
+      yield* Effect.try({
+        try: observeOwnership,
+        catch: (cause) =>
+          new EffectAcpErrors.AcpSpawnError({ command: options.spawn.command, cause }),
+      });
+      // Cgroup teardown needs only the root identity captured above.
+      if (linuxCgroupLease === undefined) {
+        yield* observePosixOwnershipLedgerContinuously({
+          childQueues: posixOwnershipChildQueues,
+          controller: posixController,
+          frontier: posixOwnershipFrontier,
+          ledger: posixOwnershipLedger,
+          root: posixOwnershipRoot,
+          rootPid: Number(child.pid),
+        }).pipe(Effect.forkIn(runtimeScope));
+      }
+    }
+
+    const signalOwnedProcessGroup = (signal: NodeJS.Signals) =>
+      Effect.try({
+        try: () => {
+          signalProcessGroup(Number(child.pid), signal);
+          return true;
+        },
+        catch: (cause) =>
+          new AcpProcessGroupTerminationError({
+            cause,
+            detail: `Failed to signal ACP process group ${child.pid} with ${signal}`,
+          }),
+      }).pipe(
+        Effect.catch((error) => {
+          const cause = error.cause as NodeJS.ErrnoException | undefined;
+          return cause?.code === "ESRCH" ? Effect.succeed(false) : Effect.fail(error);
+        }),
+      );
+    const terminateWindowsProcessTree =
+      options.windowsProcessTreeTerminator ??
+      ((pid: number) =>
+        terminateWindowsProcessTreeWithTaskkill(pid).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        ));
+    const terminatePosixProcessTree = Effect.fn("AcpSessionRuntime.terminatePosixProcessTree")(
+      function* (grace: Duration.Input, platformOverride?: NodeJS.Platform) {
+        const platform = platformOverride ?? options.processGroupPlatform;
+        if (platform === undefined || platform === "win32") {
+          return yield* new AcpProcessGroupTerminationError({
+            detail: "POSIX ACP descendant ownership requires a supported host platform",
+          });
+        }
+        const controller = yield* Effect.try({
+          try: () => posixController ?? makePosixProcessTreeController(platform),
+          catch: (cause) =>
+            isAcpProcessGroupTerminationError(cause)
+              ? cause
+              : new AcpProcessGroupTerminationError({
+                  cause,
+                  detail: `Failed to initialize ACP descendant ownership on ${platform}`,
+                }),
+        });
+        yield* terminatePosixOwnedProcessTree({
+          controller,
+          grace,
+          ledger: posixOwnershipLedger,
+          root: posixOwnershipRoot,
+          rootPid: Number(child.pid),
+        });
+      },
+    );
+    const terminateOwnedProcessGroupImpl = Effect.gen(function* () {
+      if (options.ownDetachedProcessGroup !== true) return;
+      if (options.processGroupPlatform === undefined) {
+        return yield* new AcpProcessGroupTerminationError({
+          detail: "Detached ACP process-group ownership requires a host platform",
+        });
+      }
+      if (options.processGroupPlatform === "win32") {
+        return yield* terminateWindowsProcessTree(Number(child.pid));
+      }
+      if (linuxCgroupLease !== undefined) {
+        if (posixController !== undefined) {
+          yield* Effect.sync(() =>
+            signalLinuxCgroupRootTerm({
+              controller: posixController,
+              lease: linuxCgroupLease,
+              root: posixOwnershipRoot,
+            }),
+          );
+        }
+        const grace = options.processGroupTerminationGrace ?? "1 second";
+        if (grace !== 0) yield* Effect.sleep(grace);
+        return yield* terminateLinuxCgroupLease(linuxCgroupLease);
+      }
+      if (options.ownDescendantProcessGroups === true) {
+        return yield* terminatePosixProcessTree(options.processGroupTerminationGrace ?? "1 second");
+      }
+      const groupExisted = yield* signalOwnedProcessGroup("SIGTERM");
+      if (!groupExisted) return;
+      const grace = options.processGroupTerminationGrace ?? "1 second";
+      if (grace !== 0) {
+        yield* Effect.sleep(grace);
+      }
+      yield* signalOwnedProcessGroup("SIGKILL");
+    }).pipe(withWallClock);
+    terminateProcessGroup = yield* Effect.cached(
+      Effect.uninterruptible(terminateOwnedProcessGroupImpl),
+    );
+    if (options.ownDetachedProcessGroup === true) {
+      const forceTerminateOwnedProcessGroup =
+        hostPlatform === "win32"
+          ? terminateWindowsProcessTreeWithTaskkill(Number(child.pid)).pipe(
+              Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            )
+          : linuxCgroupLease !== undefined
+            ? terminateLinuxCgroupLease(linuxCgroupLease)
+            : options.ownDescendantProcessGroups === true
+              ? terminatePosixProcessTree(0, hostPlatform)
+              : signalOwnedProcessGroup("SIGKILL").pipe(Effect.asVoid);
+      yield* Scope.addFinalizer(
+        runtimeScope,
+        Effect.uninterruptible(forceTerminateOwnedProcessGroup).pipe(
+          Effect.ignoreCause({ log: true }),
+        ),
+      );
+    }
+    yield* child.stderr.pipe(
+      Stream.decodeText(),
+      Stream.runForEach((chunk) =>
+        Ref.update(stderrTailRef, (current) => appendAcpStderrTail(current, chunk)).pipe(
+          Effect.andThen(
+            options.onStderr ? options.onStderr(chunk.slice(-maxStderrChunkLength)) : Effect.void,
+          ),
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              yield* recordTermination(error);
+              yield* Deferred.fail(stderrFailure, error);
+              yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
+            }),
           ),
         ),
-      ...(options.onOutgoingResponseFailure
-        ? { onOutgoingResponseFailure: options.onOutgoingResponseFailure }
-        : {}),
-      ...(options.onOutgoingResponse ? { onOutgoingResponse: options.onOutgoingResponse } : {}),
-      ...(options.onUndecodableNotification
-        ? { onUndecodableNotification: options.onUndecodableNotification }
-        : {}),
-    }),
-  ).pipe(Effect.provideService(Scope.Scope, runtimeScope));
+      ),
+      Effect.ensuring(Deferred.succeed(stderrDrained, undefined)),
+      Effect.ignore,
+      Effect.forkIn(runtimeScope),
+    );
 
-  const acp = yield* Effect.service(EffectAcpClient.AcpClient).pipe(Effect.provide(acpContext));
+    const acpContext = yield* Layer.build(
+      EffectAcpClient.layerChildProcess(child, {
+        ...(options.transformStdout ? { transformStdout: options.transformStdout } : {}),
+        ...(options.transformSessionUpdate
+          ? { transformSessionUpdate: options.transformSessionUpdate }
+          : {}),
+        ...(options.protocolLogging?.logIncoming !== undefined
+          ? { logIncoming: options.protocolLogging.logIncoming }
+          : {}),
+        ...(options.protocolLogging?.logOutgoing !== undefined
+          ? { logOutgoing: options.protocolLogging.logOutgoing }
+          : {}),
+        ...(options.protocolLogging?.logger ? { logger: options.protocolLogging.logger } : {}),
+        ...(options.onIncomingRequest ? { onIncomingRequest: options.onIncomingRequest } : {}),
+        onTermination: (error) =>
+          recordTermination(error).pipe(
+            Effect.ensuring(
+              Scope.close(runtimeScope, Exit.fail(error)).pipe(Effect.forkDetach, Effect.asVoid),
+            ),
+          ),
+        ...(options.onOutgoingResponseFailure
+          ? { onOutgoingResponseFailure: options.onOutgoingResponseFailure }
+          : {}),
+        ...(options.onOutgoingResponse ? { onOutgoingResponse: options.onOutgoingResponse } : {}),
+        ...(options.onUndecodableNotification
+          ? { onUndecodableNotification: options.onUndecodableNotification }
+          : {}),
+      }),
+    ).pipe(Effect.provideService(Scope.Scope, runtimeScope));
+
+    acp = yield* Effect.service(EffectAcpClient.AcpClient).pipe(Effect.provide(acpContext));
+    retireTransport = child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
+  }
 
   // Counts applied `config_option_update`s; see setConfigOption.
   const configOptionUpdates = yield* Ref.make(0);
@@ -2553,7 +2613,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     error: EffectAcpErrors.AcpError,
   ) {
     yield* recordTermination(error);
-    yield* child.kill({ forceKillAfter: "1 second" }).pipe(Effect.ignore);
+    yield* retireTransport;
   });
 
   const joinPrompt = (

@@ -42,6 +42,24 @@ import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import { parseGrepOutput } from "@t3tools/shared/grepOutput";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
+import {
+  applyAcpNativeFlavorCapabilities,
+  buildAcpInstructionSections,
+  buildAcpNativeRewoundRollbackResult,
+  formatAcpPromptWithInstructionSections,
+  normalizeAcpForkOutcome,
+  normalizeAcpRewindOutcome,
+  rollbackBeforeMsForTarget,
+  turnBelongsToOtherSession,
+  type AcpForkSessionResult,
+  type AcpInstructionSection,
+  type AcpRewindSessionResult,
+} from "./a4NativeHooks.ts";
+export {
+  buildAcpInstructionSections,
+  formatAcpPromptWithInstructionSections,
+  type AcpInstructionSection,
+};
 import { modelSelectionsEqual, trimMessageText } from "@t3tools/shared/model";
 import { looksLikeInterimNarration } from "@t3tools/shared/orchestrationV2Timeline";
 import { type SelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
@@ -510,6 +528,7 @@ export interface AcpAdapterFlavor {
   ) => Effect.Effect<string, never, ChildProcessSpawner.ChildProcessSpawner>;
   readonly driver: ProviderDriverKind;
   readonly capabilities: OrchestrationV2ProviderCapabilities;
+  readonly closeSessionOnIdleRelease?: boolean;
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
   readonly clientCapabilitiesMeta?: NonNullable<
     EffectAcpSchema.InitializeRequest["clientCapabilities"]
@@ -764,6 +783,15 @@ export interface AcpAdapterFlavor {
     readonly forkMeta: (
       nativeTurnId: string,
     ) => NonNullable<EffectAcpSchema.ForkSessionRequest["_meta"]>;
+    /** Keep the latest matching `nativeTurnId` within a turn instead of the first. */
+    readonly pickLatest?: boolean | undefined;
+    /** Implement `rollbackThread` via `session/fork` at the target turn's step when supported. */
+    readonly rollbackViaFork?: boolean | undefined;
+    /** Fallback lookup for historical turns whose `nativeTurnRef` predates `nativeTurnId`. */
+    readonly resolveHistoricalTurnId?: (input: {
+      readonly sessionId: string;
+      readonly beforeMs: number;
+    }) => Effect.Effect<string | undefined>;
   };
   /**
    * Compacts with the agent's own request, for agents that answer a `/compact` prompt as chat.
@@ -910,6 +938,24 @@ export interface AcpAdapterFlavor {
   readonly sessionCarriesPullRequestLinking?: (
     initializeResult: EffectAcpSchema.InitializeResponse,
   ) => boolean;
+  readonly rewindSession?: (input: {
+    readonly sessionId: string;
+    readonly beforeMs: number;
+  }) => Effect.Effect<AcpRewindSessionResult, ProviderAdapter.ProviderAdapterError>;
+  readonly forkSession?: (input: {
+    readonly sourceSessionId: string;
+    readonly targetSessionId: string;
+  }) => Effect.Effect<AcpForkSessionResult, ProviderAdapter.ProviderAdapterError>;
+  readonly transformAcpInstructions?: (input: {
+    readonly sessionId: string;
+    readonly inheritedFromSessionId?: string | undefined;
+    readonly interactionMode: ProviderInteractionMode;
+    readonly hasT3Mcp: boolean;
+    readonly hasDeviceTools: boolean;
+    readonly toolExposure?: McpProviderSession.McpToolExposureMode | undefined;
+    readonly afterCompaction?: boolean | undefined;
+    readonly sections: ReadonlyArray<AcpInstructionSection>;
+  }) => Effect.Effect<ReadonlyArray<AcpInstructionSection>>;
 }
 
 /**
@@ -1112,32 +1158,57 @@ const STEER_DELIVERY_BOUND = "2 seconds";
  * `session/fork` `_meta` for a fork from `providerTurnId`: none for the session head,
  * the flavor's meta for a turn the agent named, or `null` when the agent can't fork there.
  */
-function forkFromTurnMetaFor(input: {
+function resolveForkFromTurnMeta(input: {
   readonly driver: ProviderDriverKind;
   readonly flavor: Pick<AcpAdapterFlavor, "forkFromTurn">;
   readonly canForkFromTurn: boolean;
+  readonly sourceSessionId: string;
   readonly forkInput: ProviderAdapter.ProviderAdapterForkThreadInput;
-}): NonNullable<EffectAcpSchema.ForkSessionRequest["_meta"]> | undefined | null {
+}): Effect.Effect<NonNullable<EffectAcpSchema.ForkSessionRequest["_meta"]> | undefined | null> {
   const { forkInput } = input;
-  if (forkInput.providerTurnId === undefined) return undefined;
+  if (forkInput.providerTurnId === undefined) return Effect.undefined;
   const turns = (forkInput.sourceProviderTurns ?? []).filter(
     (turn) => turn.providerThreadId === forkInput.sourceProviderThread.id,
   );
   const target = turns.find((turn) => turn.id === forkInput.providerTurnId);
-  if (target === undefined) return null;
-  if (turns.every((turn) => turn.ordinal <= target.ordinal)) return undefined;
+  if (target === undefined) return Effect.succeed(null);
+  if (turns.every((turn) => turn.ordinal <= target.ordinal)) return Effect.undefined;
+  if (input.flavor.forkFromTurn === undefined || !input.canForkFromTurn) {
+    return Effect.succeed(null);
+  }
   const ref = target.nativeTurnRef;
   if (
-    input.flavor.forkFromTurn === undefined ||
-    !input.canForkFromTurn ||
-    ref === null ||
-    ref.driver !== input.driver ||
-    ref.strength !== "strong" ||
-    ref.nativeId === null
+    ref !== null &&
+    ref.driver === input.driver &&
+    ref.strength === "strong" &&
+    ref.nativeId !== null
   ) {
-    return null;
+    return Effect.succeed(input.flavor.forkFromTurn.forkMeta(ref.nativeId));
   }
-  return input.flavor.forkFromTurn.forkMeta(ref.nativeId);
+  const forkFromTurn = input.flavor.forkFromTurn;
+  const resolveHistoricalTurnId = forkFromTurn.resolveHistoricalTurnId;
+  if (resolveHistoricalTurnId === undefined) {
+    return Effect.succeed(null);
+  }
+  const beforeMs = rollbackBeforeMsForTarget(
+    {
+      providerThread: forkInput.sourceProviderThread,
+      providerThreadTurns: turns,
+      target: {
+        type: "provider_turn",
+        checkpointId: "" as never,
+        appRunOrdinal: target.ordinal,
+        providerTurn: target,
+      },
+    },
+    input.sourceSessionId,
+  );
+  if (beforeMs === undefined) return Effect.succeed(null);
+  return resolveHistoricalTurnId({ sessionId: input.sourceSessionId, beforeMs }).pipe(
+    Effect.map((resolvedId) =>
+      resolvedId === undefined ? null : forkFromTurn.forkMeta(resolvedId),
+    ),
+  );
 }
 
 function isCompactionMessage(message: ProviderAdapter.ProviderAdapterTurnMessage): boolean {
@@ -1155,6 +1226,11 @@ function negotiatedCapabilities(
   modelOptionArrivesLate: boolean,
   forksFromTurn: boolean,
   steersWithPrompt: boolean,
+  options?: {
+    readonly rollbackViaFork?: boolean;
+    readonly hasFlavorFork?: boolean;
+    readonly hasFlavorRewind?: boolean;
+  },
 ): OrchestrationV2ProviderCapabilities {
   const agent = started.initializeResult.agentCapabilities ?? {};
   const session = agent.sessionCapabilities;
@@ -1163,6 +1239,7 @@ function negotiatedCapabilities(
     modelOptionArrivesLate || canSwitchModelInSession(setup.configOptions, setup.models);
   const canLoad = agent.loadSession === true;
   const canFork = session?.fork != null;
+  const rollbackViaFork = options?.rollbackViaFork === true;
   return {
     ...base,
     sessions: {
@@ -1172,7 +1249,9 @@ function negotiatedCapabilities(
     threads: {
       ...base.threads,
       canReadThreadSnapshot: canLoad,
-      canForkThread: canFork,
+      canForkThread: rollbackViaFork
+        ? canFork || options?.hasFlavorFork === true
+        : base.threads.canForkThread || canFork,
       canForkFromTurn: canFork && forksFromTurn,
     },
     turns: {
@@ -1186,6 +1265,12 @@ function negotiatedCapabilities(
     checkpointing: {
       ...base.checkpointing,
       providerCanReadConversationSnapshot: canLoad,
+      ...(rollbackViaFork
+        ? {
+            providerCanRollbackConversation:
+              (canFork && forksFromTurn) || options?.hasFlavorRewind === true,
+          }
+        : {}),
     },
   };
 }
@@ -2831,13 +2916,43 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         });
   const driver = flavor.driver;
   const continuationRequests = options.continuationRequests;
+  const inheritedNativeSessions = new Map<string, string>();
+  const sharedDeliveredInstructionStates = new Map<string, T3AcpInstructionState>();
+  const sharedDeliveredRuntimeInstructions = new Map<string, string>();
+
+  const setBoundedMapEntry = <V>(map: Map<string, V>, key: string, value: V) => {
+    map.delete(key);
+    map.set(key, value);
+    if (map.size > 512) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+  };
+
+  const recordForkedSessionInheritance = (sourceSessionId: string, forkedSessionId: string) => {
+    if (sourceSessionId === forkedSessionId) return;
+    const rootSource = inheritedNativeSessions.get(sourceSessionId) ?? sourceSessionId;
+    setBoundedMapEntry(inheritedNativeSessions, forkedSessionId, rootSource);
+    const sourceInstructions = sharedDeliveredInstructionStates.get(sourceSessionId);
+    if (sourceInstructions !== undefined) {
+      setBoundedMapEntry(sharedDeliveredInstructionStates, forkedSessionId, sourceInstructions);
+    }
+    const sourceRuntime = sharedDeliveredRuntimeInstructions.get(sourceSessionId);
+    if (sourceRuntime !== undefined) {
+      setBoundedMapEntry(sharedDeliveredRuntimeInstructions, forkedSessionId, sourceRuntime);
+    }
+  };
 
   const readCapabilities = Effect.gen(function* () {
-    if (flavor.supportsNativeGoals === undefined) return flavor.capabilities;
+    const base = applyAcpNativeFlavorCapabilities(flavor.capabilities, {
+      hasRewind: flavor.rewindSession !== undefined,
+      hasFork: flavor.forkSession !== undefined,
+    });
+    if (flavor.supportsNativeGoals === undefined) return base;
     return {
-      ...flavor.capabilities,
+      ...base,
       turns: {
-        ...flavor.capabilities.turns,
+        ...base.turns,
         supportsNativeGoals: yield* flavor.supportsNativeGoals,
       },
     };
@@ -9700,7 +9815,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               if (nativePromptId !== undefined) {
                 const context = yield* Ref.get(activeTurn);
                 if (context !== null && context.nativeThreadId === rawNotification.sessionId) {
-                  context.nativePromptId ??= nativePromptId;
+                  if (flavor.forkFromTurn?.pickLatest === true) {
+                    context.nativePromptId = nativePromptId;
+                  } else {
+                    context.nativePromptId ??= nativePromptId;
+                  }
                 }
               }
               const injectedSteerId = flavor.steering?.injectedSteerId?.(rawNotification);
@@ -10772,6 +10891,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           flavor.modelOptionArrivesLate === true,
           flavor.forkFromTurn?.supported(started.initializeResult) === true,
           steersWithPrompt,
+          {
+            rollbackViaFork: flavor.forkFromTurn?.rollbackViaFork === true,
+            hasFlavorFork: flavor.forkSession !== undefined,
+            hasFlavorRewind: flavor.rewindSession !== undefined,
+          },
         );
         const canLoadSession = started.initializeResult.agentCapabilities?.loadSession === true;
         const canResumeSession =
@@ -12298,7 +12422,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           );
           // Read delivery state after the awaits above, so a compaction that lands
           // while the prompt is prepared still resends the notes in this prompt.
-          const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
+          const previousInstructionState =
+            (yield* Ref.get(promptInstructionStates)).get(sessionId) ??
+            sharedDeliveredInstructionStates.get(sessionId);
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
           const deliveredContext = (yield* Ref.get(deliveredAppContext)).get(sessionId);
           const appContextEntries = unsentAcpAppContext(
@@ -12306,13 +12432,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             deliveredContext,
             isNativeSlashCommand,
           );
-          const text = t3AcpPromptWithInstructions({
-            prompt: messageText,
-            state: instructionState,
-            ...(previousInstructionState === undefined || compactionMarker !== undefined
-              ? {}
-              : { previousState: previousInstructionState }),
-          });
+          const effectivePreviousState =
+            previousInstructionState === undefined || compactionMarker !== undefined
+              ? undefined
+              : previousInstructionState;
           const sessionSetup = yield* Ref.get(activeSessionSetup);
           const runtimeInstructions = buildRuntimeInstructions({
             agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
@@ -12323,11 +12446,79 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               sessionSetup === null ||
               flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true,
           });
+          const previousRuntimeInstructions =
+            (yield* Ref.get(promptRuntimeInstructions)).get(sessionId) ??
+            sharedDeliveredRuntimeInstructions.get(sessionId);
           // The agent keeps its own history, so resend only after compaction or when the text changes.
-          const sendRuntimeInstructions =
+          const needsRuntimeInstructions =
             !isNativeSlashCommand &&
-            (compactionMarker !== undefined ||
-              (yield* Ref.get(promptRuntimeInstructions)).get(sessionId) !== runtimeInstructions);
+            (compactionMarker !== undefined || previousRuntimeInstructions !== runtimeInstructions);
+          let text: string;
+          let markInstructionDelivered = false;
+          let runtimeInstructionsToSend: string | undefined = needsRuntimeInstructions
+            ? runtimeInstructions
+            : undefined;
+          const markRuntimeInstructionsDelivered = needsRuntimeInstructions;
+          if (flavor.transformAcpInstructions === undefined) {
+            text = t3AcpPromptWithInstructions({
+              prompt: messageText,
+              state: instructionState,
+              ...(effectivePreviousState === undefined
+                ? {}
+                : { previousState: effectivePreviousState }),
+            });
+            markInstructionDelivered = text !== messageText;
+          } else {
+            const isSlash = messageText.trimStart().startsWith("/");
+            const instructionsUnchanged =
+              effectivePreviousState !== undefined &&
+              effectivePreviousState.interactionMode === instructionState.interactionMode &&
+              effectivePreviousState.hasT3Mcp === instructionState.hasT3Mcp &&
+              effectivePreviousState.hasBrowserTools === instructionState.hasBrowserTools &&
+              effectivePreviousState.hasDeviceTools === instructionState.hasDeviceTools &&
+              effectivePreviousState.toolExposure === instructionState.toolExposure;
+            const needsInstructions = !isSlash && !instructionsUnchanged;
+            if (!needsInstructions && (isSlash || !needsRuntimeInstructions)) {
+              text = messageText;
+              if (isSlash) runtimeInstructionsToSend = undefined;
+            } else {
+              const candidateSections = [
+                ...(needsInstructions ? buildAcpInstructionSections(instructionState) : []),
+                ...(needsRuntimeInstructions
+                  ? [{ id: "runtime_info", content: runtimeInstructions }]
+                  : []),
+              ];
+              const inheritedFromSessionId = inheritedNativeSessions.get(sessionId);
+              const transformedSections = yield* flavor.transformAcpInstructions({
+                sessionId,
+                ...(inheritedFromSessionId === undefined ? {} : { inheritedFromSessionId }),
+                interactionMode: instructionState.interactionMode,
+                hasT3Mcp: instructionState.hasT3Mcp,
+                hasDeviceTools: instructionState.hasDeviceTools,
+                ...(instructionState.toolExposure === undefined
+                  ? {}
+                  : { toolExposure: instructionState.toolExposure }),
+                ...(compactionMarker !== undefined ? { afterCompaction: true } : {}),
+                sections: candidateSections,
+              });
+              const runtimeSection = transformedSections.find(
+                (section) => section.id === "runtime_info",
+              );
+              const instructionSections = transformedSections.filter(
+                (section) => section.id !== "runtime_info",
+              );
+              text = needsInstructions
+                ? formatAcpPromptWithInstructionSections(messageText, instructionSections)
+                : messageText;
+              markInstructionDelivered = needsInstructions;
+              runtimeInstructionsToSend =
+                needsRuntimeInstructions &&
+                runtimeSection !== undefined &&
+                runtimeSection.content.trim().length > 0
+                  ? runtimeSection.content
+                  : undefined;
+            }
+          }
           const promptText = flavor.buildAttachmentPrompt ? trimMessageText(text) : text;
           const prompt: Array<EffectAcpSchema.ContentBlock> =
             promptText.length > 0 ? [{ type: "text", text: promptText }] : [];
@@ -12346,13 +12537,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               })),
             );
           }
-          if (sendRuntimeInstructions) {
-            prompt.push({ type: "text", text: runtimeInstructions });
+          if (runtimeInstructionsToSend !== undefined) {
+            prompt.push({ type: "text", text: runtimeInstructionsToSend });
           }
           return {
             prompt,
-            instructionState: text === messageText ? undefined : instructionState,
-            runtimeInstructions: sendRuntimeInstructions ? runtimeInstructions : undefined,
+            instructionState: markInstructionDelivered ? instructionState : undefined,
+            runtimeInstructions: markRuntimeInstructionsDelivered ? runtimeInstructions : undefined,
             appContextEntries,
             compactionMarker,
           };
@@ -12490,12 +12681,22 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     const promptParts = settle.promptParts;
                     yield* Ref.update(promptInstructionStates, (current) => {
                       if (promptParts?.instructionState === undefined) return current;
+                      setBoundedMapEntry(
+                        sharedDeliveredInstructionStates,
+                        context.nativeThreadId,
+                        promptParts.instructionState,
+                      );
                       const updated = new Map(current);
                       updated.set(context.nativeThreadId, promptParts.instructionState);
                       return updated;
                     });
                     yield* Ref.update(promptRuntimeInstructions, (current) => {
                       if (promptParts?.runtimeInstructions === undefined) return current;
+                      setBoundedMapEntry(
+                        sharedDeliveredRuntimeInstructions,
+                        context.nativeThreadId,
+                        promptParts.runtimeInstructions,
+                      );
                       const updated = new Map(current);
                       updated.set(context.nativeThreadId, promptParts.runtimeInstructions);
                       return updated;
@@ -13611,7 +13812,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const transportHadOutstandingResponses = yield* closeNativeTransport;
             const sessionCapabilities =
               started.initializeResult.agentCapabilities?.sessionCapabilities;
-            if (sessionCapabilities?.close != null) {
+            if (sessionCapabilities?.close != null && flavor.closeSessionOnIdleRelease !== false) {
               yield* runtimeTransitionPermit.withPermitsIfAvailable(1)(
                 Effect.gen(function* () {
                   const teardownState = yield* Ref.get(runtimeTeardownState);
@@ -14543,6 +14744,140 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   prepareTerminalEnvironment(
                     yield* readSessionTerminalEnvironment(rollbackInput.providerThread.appThreadId),
                   );
+                  const nativeSessionId = rollbackInput.providerThread.nativeThreadRef?.nativeId;
+                  if (
+                    rollbackInput.target.type !== "thread_start" &&
+                    flavor.forkFromTurn?.rollbackViaFork === true &&
+                    nativeSessionId != null
+                  ) {
+                    const targetTurn = rollbackInput.target.providerTurn;
+                    if (
+                      targetTurn.providerThreadId === rollbackInput.providerThread.id &&
+                      !turnBelongsToOtherSession(targetTurn, nativeSessionId)
+                    ) {
+                      prepareTerminalEnvironment(
+                        yield* readSessionTerminalEnvironment(
+                          rollbackInput.providerThread.appThreadId,
+                        ),
+                      );
+                      yield* restartRuntimeAfterTeardownIfRequired(
+                        rollbackInput.providerThread.appThreadId,
+                      ).pipe(Effect.ensuring(Effect.suspend(() => reportStartupPhase(undefined))));
+                      const runtimeSupportsForkRollback =
+                        started.initializeResult.agentCapabilities?.sessionCapabilities?.fork !=
+                          null && flavor.forkFromTurn.supported(started.initializeResult);
+                      if (runtimeSupportsForkRollback) {
+                        const ref = targetTurn.nativeTurnRef;
+                        let targetStepId =
+                          ref !== null &&
+                          ref.driver === driver &&
+                          ref.strength === "strong" &&
+                          ref.nativeId !== null
+                            ? ref.nativeId
+                            : undefined;
+                        if (
+                          targetStepId === undefined &&
+                          flavor.forkFromTurn.resolveHistoricalTurnId !== undefined
+                        ) {
+                          const beforeMs = rollbackBeforeMsForTarget(
+                            rollbackInput,
+                            nativeSessionId,
+                          );
+                          if (beforeMs !== undefined) {
+                            targetStepId = yield* flavor.forkFromTurn.resolveHistoricalTurnId({
+                              sessionId: nativeSessionId,
+                              beforeMs,
+                            });
+                          }
+                        }
+                        if (targetStepId !== undefined) {
+                          const mcpContext = yield* readSessionMcpContext(
+                            rollbackInput.providerThread.appThreadId,
+                          );
+                          const rewoundOutcome = yield* Effect.result(
+                            runtime.forkSession(
+                              nativeSessionId,
+                              acpMcpActivation(mcpContext),
+                              flavor.forkFromTurn.forkMeta(targetStepId),
+                            ),
+                          );
+                          if (rewoundOutcome._tag === "Success") {
+                            const rewound = rewoundOutcome.success;
+                            recordForkedSessionInheritance(nativeSessionId, rewound.sessionId);
+                            if (rewound.sessionId !== nativeSessionId) {
+                              yield* runtime.closeSession(nativeSessionId).pipe(Effect.ignore);
+                            }
+                            rememberTerminalEnvironment(
+                              rewound.sessionId,
+                              yield* readSessionTerminalEnvironment(
+                                rollbackInput.providerThread.appThreadId,
+                              ),
+                            );
+                            yield* Ref.set(activeSessionId, rewound.sessionId);
+                            yield* Ref.set(loadingSessionId, null);
+                            yield* setActiveSessionSetup(rewound);
+                            yield* Ref.set(snapshot, emptySnapshotState());
+                            yield* cancelPendingRuntimeRequests();
+                            yield* endReleasedTools("failed");
+                            const rewoundResult = buildAcpNativeRewoundRollbackResult({
+                              driver,
+                              providerThread: rollbackInput.providerThread,
+                              nativeSessionId: rewound.sessionId,
+                              now: yield* DateTime.now,
+                            });
+                            yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+                              new Map(current).set(rewound.sessionId, rewoundResult.providerThread),
+                            );
+                            return rewoundResult;
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if (
+                    rollbackInput.target.type !== "thread_start" &&
+                    flavor.rewindSession !== undefined &&
+                    nativeSessionId != null
+                  ) {
+                    const beforeMs = rollbackBeforeMsForTarget(rollbackInput, nativeSessionId);
+                    if (beforeMs !== undefined) {
+                      if (runtimeScope !== undefined) {
+                        const currentGeneration = yield* Ref.get(runtimeCallbackGeneration);
+                        yield* runtimeCallbackPermit.withPermit(
+                          quarantineNativeTransportAtGeneration(currentGeneration),
+                        );
+                        yield* Scope.close(runtimeScope, Exit.void).pipe(Effect.ignore);
+                        runtimeScope = undefined;
+                      }
+                      yield* Ref.set(runtimeRestartRequired, true);
+                      yield* Ref.set(activeSessionId, null);
+                      yield* Ref.set(activeSessionSetup, null);
+                      yield* Ref.set(loadingSessionId, null);
+                      yield* Ref.set(snapshot, emptySnapshotState());
+                      const rewindOutcome = normalizeAcpRewindOutcome(
+                        yield* flavor.rewindSession({
+                          sessionId: nativeSessionId,
+                          beforeMs,
+                        }),
+                      );
+                      if (rewindOutcome.status === "recovery_required") {
+                        return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                          driver,
+                          detail: `ACP native rewind requires recovery (${rewindOutcome.operationId}): ${rewindOutcome.detail}`,
+                        });
+                      }
+                      if (rewindOutcome.status === "committed") {
+                        yield* cancelPendingRuntimeRequests();
+                        yield* endReleasedTools("failed");
+                        return buildAcpNativeRewoundRollbackResult({
+                          driver,
+                          providerThread: rollbackInput.providerThread,
+                          nativeSessionId,
+                          now: yield* DateTime.now,
+                        });
+                      }
+                    }
+                  }
                   const replacement = yield* startFreshSession(
                     rollbackInput.providerThread.appThreadId,
                   ).pipe(Effect.retry({ times: 1 }));
@@ -14594,10 +14929,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       detail: "ACP driver did not negotiate session/fork",
                     });
                   }
-                  const forkMeta = forkFromTurnMetaFor({
+                  const sourceSessionId = yield* nativeThreadId(
+                    driver,
+                    forkInput.sourceProviderThread,
+                  );
+                  const forkMeta = yield* resolveForkFromTurnMeta({
                     driver,
                     flavor,
                     canForkFromTurn: capabilities.threads.canForkFromTurn,
+                    sourceSessionId,
                     forkInput,
                   });
                   if (forkMeta === null) {
@@ -14606,22 +14946,40 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       detail: "ACP session/fork can only fork the current session head",
                     });
                   }
-                  const sourceSessionId = yield* nativeThreadId(
-                    driver,
-                    forkInput.sourceProviderThread,
-                  );
                   const mcpContext = yield* readMcpContext(forkInput.targetThreadId);
                   prepareTerminalEnvironment(mcpContext.processEnvironment);
-                  const forked = yield* runtime.forkSession(
-                    sourceSessionId,
-                    acpMcpActivation(mcpContext),
-                    forkMeta,
-                  );
+                  const runtimeSupportsFork =
+                    started.initializeResult.agentCapabilities?.sessionCapabilities?.fork != null;
+                  let forked: AcpSessionRuntime.AcpSessionRuntimeStartResult;
+                  if (runtimeSupportsFork || flavor.forkSession === undefined) {
+                    forked = yield* runtime.forkSession(
+                      sourceSessionId,
+                      acpMcpActivation(mcpContext),
+                      forkMeta,
+                    );
+                  } else {
+                    const targetSessionId = yield* random.uuidV4();
+                    const forkOutcome = normalizeAcpForkOutcome(
+                      yield* flavor.forkSession({
+                        sourceSessionId,
+                        targetSessionId,
+                      }),
+                    );
+                    if (forkOutcome.status !== "committed") {
+                      return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                        driver,
+                        detail: `ACP native fork did not fork session ${sourceSessionId} (${forkOutcome.status})`,
+                      });
+                    }
+                    forked = yield* activateSession(targetSessionId, forkInput.targetThreadId);
+                  }
+                  recordForkedSessionInheritance(sourceSessionId, forked.sessionId);
                   rememberTerminalEnvironment(
                     forked.sessionId,
                     yield* readSessionTerminalEnvironment(forkInput.targetThreadId),
                   );
                   yield* Ref.set(activeSessionId, forked.sessionId);
+                  yield* Ref.set(loadingSessionId, null);
                   yield* setActiveSessionSetup(forked);
                   yield* Ref.set(activeSelection, null);
                   yield* Ref.set(activeInteractionMode, null);

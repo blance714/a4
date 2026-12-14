@@ -4,9 +4,21 @@ import * as Schema from "effect/Schema";
 import { compareSemverVersions } from "./semver.ts";
 
 const CLI_RELEASE_REPOSITORY = "pingdotgg/t3code";
+export const A4_RELEASE_REPOSITORY = "blance714/a4";
 export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
+export const A4_RELEASES_PAGE_URL = `https://github.com/${A4_RELEASE_REPOSITORY}/releases`;
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
+
+export function isA4ReleaseVersion(version: string): boolean {
+  return /-a4(?:\.|$)/i.test(version.trim());
+}
+
+export function cliReleasesPageUrl(version?: string): string {
+  return version !== undefined && isA4ReleaseVersion(version)
+    ? A4_RELEASES_PAGE_URL
+    : CLI_RELEASES_PAGE_URL;
+}
 
 // Keep archive keys aligned with the Linux matrix, Windows ARM64 build, and cli_archive rows in release.yml,
 // and with the SSH runner's host check in packages/ssh/src/tunnel.ts.
@@ -43,12 +55,15 @@ export function cliArchiveFileName(version: string, platformKey: CliArchivePlatf
 }
 
 const CLI_RELEASE_DEFAULT_BASE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases/download`;
+const A4_RELEASE_DEFAULT_BASE_URL = `https://github.com/${A4_RELEASE_REPOSITORY}/releases/download`;
 
-export function cliReleaseDownloadBaseUrl(
-  version: string,
-  baseUrl: string | undefined = CLI_RELEASE_DEFAULT_BASE_URL,
-): string {
-  return `${(baseUrl?.trim() || CLI_RELEASE_DEFAULT_BASE_URL).replace(/\/+$/, "")}/v${version}`;
+function defaultReleaseBaseUrlForVersion(version: string): string {
+  return isA4ReleaseVersion(version) ? A4_RELEASE_DEFAULT_BASE_URL : CLI_RELEASE_DEFAULT_BASE_URL;
+}
+
+export function cliReleaseDownloadBaseUrl(version: string, baseUrl?: string | undefined): string {
+  const fallback = defaultReleaseBaseUrlForVersion(version);
+  return `${(baseUrl?.trim() || fallback).replace(/\/+$/, "")}/v${version}`;
 }
 
 /** `segments` added to `baseUrl`'s path, keeping its query, such as a signed mirror URL's token. */
@@ -62,9 +77,10 @@ export function releaseAssetUrl(baseUrl: string, ...segments: ReadonlyArray<stri
 export function cliReleaseAssetUrl(
   version: string,
   fileName: string,
-  baseUrl: string | undefined = CLI_RELEASE_DEFAULT_BASE_URL,
+  baseUrl?: string | undefined,
 ): string {
-  return releaseAssetUrl(baseUrl?.trim() || CLI_RELEASE_DEFAULT_BASE_URL, `v${version}`, fileName);
+  const fallback = defaultReleaseBaseUrlForVersion(version);
+  return releaseAssetUrl(baseUrl?.trim() || fallback, `v${version}`, fileName);
 }
 
 export function parseChecksums(text: string): ReadonlyMap<string, string> {

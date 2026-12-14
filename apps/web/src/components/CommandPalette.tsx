@@ -1,6 +1,7 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { type MessageResolver } from "../i18n/messages";
+import { useA4ActivePanels } from "../a4Ui/panelRegistryStore";
 import { ThreadContextDragGhost } from "./chat/ThreadContextDragGhost";
 import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
@@ -1091,6 +1092,7 @@ function OpenCommandPaletteDialog(props: {
   };
 
   // Pinning from a row keeps rows in place while the palette is open.
+  const activeA4Panels = useA4ActivePanels(activeThread?.environmentId ?? null);
   const projectSearchItems = useOrderWhileOpen(
     buildProjectSearchItems(
       {
@@ -1866,6 +1868,30 @@ function OpenCommandPaletteDialog(props: {
         useRightPanelStore.getState().open(threadRef, "subagents");
       },
     });
+  }
+
+  if (activeThread !== null && activeA4Panels.length > 0) {
+    const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
+    for (const panel of activeA4Panels) {
+      actionItems.push({
+        kind: "action",
+        value: `action:open-a4-panel:${panel.pluginId}:${panel.panelId}`,
+        searchTerms: panel.searchTerms ?? [
+          panel.title.toLowerCase(),
+          panel.pluginName.toLowerCase(),
+        ],
+        title: panel.commandTitle ?? panel.title,
+        icon: <ChartNoAxesColumnIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          useRightPanelStore.getState().openA4Panel(threadRef, {
+            pluginId: panel.pluginId,
+            panelId: panel.panelId,
+            title: panel.title,
+            ...(panel.icon === undefined ? {} : { icon: panel.icon }),
+          });
+        },
+      });
+    }
   }
 
   if (activeThread !== null && canShareActiveThreadWithGuest) {

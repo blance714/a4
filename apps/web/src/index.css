@@ -273,6 +273,18 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --color-guest: var(--guest);
   --color-guest-foreground: var(--guest-foreground);
   --color-guest-surface: var(--guest-surface);
+  --color-metric-input: var(--metric-input);
+  --color-metric-input-bg: var(--metric-input-bg);
+  --color-metric-input-border: var(--metric-input-border);
+  --color-metric-output: var(--metric-output);
+  --color-metric-output-bg: var(--metric-output-bg);
+  --color-metric-output-border: var(--metric-output-border);
+  --color-metric-hit: var(--metric-hit);
+  --color-metric-hit-bg: var(--metric-hit-bg);
+  --color-metric-hit-border: var(--metric-hit-border);
+  --color-metric-anomaly: var(--metric-anomaly);
+  --color-metric-anomaly-bg: var(--metric-anomaly-bg);
+  --color-metric-anomaly-border: var(--metric-anomaly-border);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-ring: var(--contrast-ring);
   --color-input: var(--contrast-input);
@@ -1299,6 +1311,19 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --warning-surface: color-mix(in srgb, var(--warning) 8%, transparent);
   --update: var(--primary);
   --update-foreground: var(--primary);
+  /* CVD-safe telemetry & context metrics: sky-blue input, magenta-purple output, teal hit, vermilion anomaly. */
+  --metric-input: #0284c7;
+  --metric-input-bg: #f0f9ff;
+  --metric-input-border: #bae6fd;
+  --metric-output: #c026d3;
+  --metric-output-bg: #fdf4ff;
+  --metric-output-border: #f5d0fe;
+  --metric-hit: #0d9488;
+  --metric-hit-bg: #f0fdfa;
+  --metric-hit-border: #99f6e4;
+  --metric-anomaly: #ea580c;
+  --metric-anomaly-bg: #fff7ed;
+  --metric-anomaly-border: #fed7aa;
   /* Keep every sidebar primitive on the same light surface hierarchy, including
      portaled mobile sheets and settings navigation outside the app sidebar. */
   --sidebar: var(--color-zinc-50);
@@ -1352,6 +1377,18 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     --warning-foreground: var(--color-amber-400);
     --warning-surface: color-mix(in srgb, var(--warning) 16%, transparent);
     --update-foreground: var(--color-blue-400);
+    --metric-input: #38bdf8;
+    --metric-input-bg: rgb(56 189 248 / 14%);
+    --metric-input-border: rgb(56 189 248 / 28%);
+    --metric-output: #e879f9;
+    --metric-output-bg: rgb(232 121 249 / 14%);
+    --metric-output-border: rgb(232 121 249 / 28%);
+    --metric-hit: #2dd4bf;
+    --metric-hit-bg: rgb(45 212 191 / 14%);
+    --metric-hit-border: rgb(45 212 191 / 28%);
+    --metric-anomaly: #fb923c;
+    --metric-anomaly-bg: rgb(251 146 60 / 15%);
+    --metric-anomaly-border: rgb(251 146 60 / 30%);
     --sidebar: var(--card);
     --sidebar-control-surface: var(--muted);
     --sidebar-row-hover: var(--accent);

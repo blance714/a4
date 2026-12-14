@@ -50,6 +50,11 @@ const FilePreviewPanel = lazy(() => import("../files/FilePreviewPanel"));
 const PullRequestDetailPanel = lazy(() => trackRequiredChunkLoad(loadPullRequestDetailPanel));
 const IssueDetailPanel = lazy(() => trackRequiredChunkLoad(loadIssueDetailPanel));
 const ThreadPullRequestsPanel = lazy(() => trackRequiredChunkLoad(loadThreadPullRequestsPanel));
+const A4RemotePanelHost = lazy(() =>
+  import("../../a4Ui/A4RemotePanelHost").then((module) => ({
+    default: module.A4RemotePanelHost,
+  })),
+);
 
 type RightPanelTerminalProps = Omit<
   PersistentThreadTerminalPanelProps,
@@ -350,5 +355,17 @@ export function RightPanelSurfaceContent(props: {
         </Suspense>
       );
     }
+    case "a4-panel":
+      return (
+        <Suspense fallback={null}>
+          <A4RemotePanelHost
+            key={`${surface.pluginId}:${surface.panelId}`}
+            pluginId={surface.pluginId}
+            panelId={surface.panelId}
+            threadRef={threadRef}
+            visible={visible}
+          />
+        </Suspense>
+      );
   }
 }

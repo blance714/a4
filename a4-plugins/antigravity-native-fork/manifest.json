@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "id": "antigravity-native-fork",
+  "name": "Antigravity Native Fork",
+  "version": "0.2.0",
+  "description": "Clones live Antigravity SQLite trajectories via VACUUM INTO and rewrites session metadata for instant native thread forking.",
+  "entry": "./index.mjs",
+  "capabilities": {
+    "provider.fork.head": "^1.0"
+  },
+  "permissions": {
+    "fs": [
+      {
+        "scope": "providerSessions:antigravity",
+        "access": "write"
+      }
+    ],
+    "network": [],
+    "subprocess": [],
+    "secrets": []
+  }
+}

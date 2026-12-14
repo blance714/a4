@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.plugin.json",
+  "compilerOptions": {
+    "paths": {
+      "react": ["../apps/web/node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["../apps/web/node_modules/@types/react/jsx-runtime.d.ts"]
+    }
+  },
+  "include": ["index.d.ts"]
+}

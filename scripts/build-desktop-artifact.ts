@@ -66,7 +66,12 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 const LINUX_ICON_SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512] as const;
 const DESKTOP_APP_ID = "com.t3tools.t3code";
+const A4_DESKTOP_APP_ID = "com.blance714.a4";
 const APPLE_TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
+
+export function isA4DesktopVersion(version: string): boolean {
+  return /-a4(?:\.|$)/i.test(version.trim());
+}
 
 const BuildPlatform = Schema.Literals(["mac", "linux", "win"]);
 const BuildArch = Schema.Literals(["arm64", "x64", "universal"]);
@@ -1120,6 +1125,15 @@ export const DESKTOP_EXTRA_RESOURCES = [
     to: "resource-monitor",
   },
 ] as const;
+export const A4_PLUGINS_EXTRA_RESOURCE = {
+  from: "a4-plugins",
+  to: "a4-plugins",
+  filter: ["**/*", "!**/src/**", "!**/tsconfig.json"],
+} as const;
+export const A4_MAC_ASSETS_CAR_EXTRA_RESOURCE = {
+  from: "assets/a4/Assets.car",
+  to: "Assets.car",
+} as const;
 export const LINUX_CAPTURE_EXTRA_RESOURCES = [
   {
     from: "apps/desktop/prod-resources/hyprland-capture",
@@ -2834,6 +2848,7 @@ export function resolveDesktopRuntimeDependencies(
 
 export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig")(function* (
   updateChannel: "latest" | "nightly",
+  version?: string,
 ) {
   const env = yield* Config.all({
     updateRepository: Config.String("T3CODE_DESKTOP_UPDATE_REPOSITORY").pipe(Config.option),
@@ -2849,12 +2864,19 @@ export const resolveGitHubPublishConfig = Effect.fn("resolveGitHubPublishConfig"
   const [owner, repo, ...rest] = rawRepo.split("/");
   if (!owner || !repo || rest.length > 0) return undefined;
 
+  const isA4Stable =
+    updateChannel === "latest" && version !== undefined && isA4DesktopVersion(version);
+
   return {
     provider: "github",
     owner,
     repo,
     releaseType: updateChannel === "nightly" ? "prerelease" : "release",
-    ...(updateChannel === "nightly" ? { channel: "nightly" as const } : {}),
+    ...(updateChannel === "nightly"
+      ? { channel: "nightly" as const }
+      : isA4Stable
+        ? { channel: "latest" as const }
+        : {}),
   };
 });
 
@@ -2867,10 +2889,20 @@ export function isDesktopPreviewVersion(version: string): boolean {
 }
 
 export function resolveDesktopWebAssetBrand(version: string): WebAssetBrand {
+  if (isA4DesktopVersion(version)) {
+    return "a4";
+  }
   return resolveWebAssetBrandForChannel(resolveDesktopUpdateChannel(version));
 }
 
 export function resolveDesktopBuildIconAssets(version: string): DesktopBuildIconAssets {
+  if (isA4DesktopVersion(version)) {
+    return {
+      macIconPng: BRAND_ASSET_PATHS.a4MacIconPng,
+      linuxIconPng: BRAND_ASSET_PATHS.a4LinuxIconPng,
+      windowsIconIco: BRAND_ASSET_PATHS.a4WindowsIconIco,
+    };
+  }
   if (resolveDesktopUpdateChannel(version) === "nightly") {
     return {
       macIconPng: BRAND_ASSET_PATHS.nightlyMacIconPng,
@@ -2902,6 +2934,9 @@ export function resolvePackageManagerUserAgent(packageManager: string): string {
 }
 
 export function resolveDesktopProductName(version: string): string {
+  if (isA4DesktopVersion(version)) {
+    return resolveDesktopUpdateChannel(version) === "nightly" ? "A4 (Nightly)" : "A4";
+  }
   return resolveDesktopUpdateChannel(version) === "nightly"
     ? "T3 Code (Nightly)"
     : (desktopPackageJson.productName ?? "T3 Code");
@@ -2924,11 +2959,12 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   arch?: typeof BuildArch.Type,
   officeUnpack: readonly string[] = [],
 ) {
+  const isA4 = isA4DesktopVersion(version);
   const buildConfig: Record<string, unknown> = {
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
-    appId: DESKTOP_APP_ID,
+    appId: isA4 ? A4_DESKTOP_APP_ID : DESKTOP_APP_ID,
     productName: resolveDesktopProductName(version),
-    artifactName: "T3-Code-${version}-${arch}.${ext}",
+    artifactName: isA4 ? "A4-${version}-${arch}.${ext}" : "T3-Code-${version}-${arch}.${ext}",
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     // runAsNode stays on: the app starts its server, helpers and the `t3` shim by running this
     // binary as Node, and that mode still accepts inspector flags.
@@ -2962,6 +2998,8 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
         }),
     extraResources: [
       ...DESKTOP_EXTRA_RESOURCES,
+      ...(isA4 ? [A4_PLUGINS_EXTRA_RESOURCE] : []),
+      ...(isA4 && platform === "mac" ? [A4_MAC_ASSETS_CAR_EXTRA_RESOURCE] : []),
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
       ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
@@ -2973,7 +3011,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
   buildConfig.publish = null;
   if (!isDesktopPreviewVersion(version)) {
-    const publishConfig = yield* resolveGitHubPublishConfig(updateChannel);
+    const publishConfig = yield* resolveGitHubPublishConfig(updateChannel, version);
     if (publishConfig) {
       buildConfig.publish = [publishConfig];
     } else if (mockUpdates) {
@@ -2995,6 +3033,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       icon: "icon.icns",
       category: "public.app-category.developer-tools",
       extendInfo: {
+        ...(isA4 ? { CFBundleIconName: "icon" } : {}),
         // macOS 26 offers Messages/Mail codes in every text field unless opted out.
         NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac: true,
         NSLocalNetworkUsageDescription:
@@ -3094,9 +3133,12 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     };
     // electron-updater replaces an installed AppImage in place only when its name has no x.y.z version.
     if (buildConfig.publish) {
+      const appImagePrefix = isA4 ? "A4" : "T3-Code";
       buildConfig.appImage = {
         artifactName:
-          updateChannel === "nightly" ? "T3-Code-Nightly-${arch}.${ext}" : "T3-Code-${arch}.${ext}",
+          updateChannel === "nightly"
+            ? `${appImagePrefix}-Nightly-\${arch}.\${ext}`
+            : `${appImagePrefix}-\${arch}.\${ext}`,
       };
     }
     buildConfig.deb = {
@@ -4137,10 +4179,29 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   const stageProdResourcesDir = path.join(stageAppDir, "apps/desktop/prod-resources");
   yield* fs.copy(stageResourcesDir, stageProdResourcesDir);
 
+  if (isA4DesktopVersion(appVersion)) {
+    const bundledA4PluginsDir = path.join(repoRoot, "a4-plugins");
+    if (yield* fs.exists(bundledA4PluginsDir).pipe(Effect.orElseSucceed(() => false))) {
+      yield* fs.copy(bundledA4PluginsDir, path.join(stageAppDir, "a4-plugins"));
+    }
+    if (options.platform === "mac") {
+      const macAssetsCar = path.join(repoRoot, "assets/a4/Assets.car");
+      if (yield* fs.exists(macAssetsCar).pipe(Effect.orElseSucceed(() => false))) {
+        yield* fs.makeDirectory(path.join(stageAppDir, "assets/a4"), { recursive: true });
+        yield* fs.copyFile(macAssetsCar, path.join(stageAppDir, "assets/a4/Assets.car"));
+      }
+    }
+  }
+
+  const repoEnvForSigning =
+    options.platform === "mac" && options.signed ? loadRepoEnv({ repoRoot }) : undefined;
+  const skipMacPasskeySigning =
+    isA4DesktopVersion(appVersion) &&
+    !(repoEnvForSigning?.T3CODE_MACOS_PROVISIONING_PROFILE?.trim() ?? "");
   const configuredMacPasskeySigning =
-    options.platform === "mac" && options.signed
+    repoEnvForSigning && !skipMacPasskeySigning
       ? yield* Effect.try({
-          try: () => resolveMacPasskeySigningConfiguration(loadRepoEnv({ repoRoot })),
+          try: () => resolveMacPasskeySigningConfiguration(repoEnvForSigning),
           catch: MacPasskeySigningConfigurationResolutionError.fromCause,
         })
       : undefined;

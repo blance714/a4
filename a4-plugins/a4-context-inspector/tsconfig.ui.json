@@ -1,0 +1,12 @@
+{
+  "extends": "../../a4-ui/tsconfig.plugin.json",
+  "compilerOptions": {
+    "paths": {
+      "@a4/ui": ["../../a4-ui/index.d.ts"],
+      "react": ["../../apps/web/node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["../../apps/web/node_modules/@types/react/jsx-runtime.d.ts"],
+      "lucide-react": ["../../apps/web/node_modules/lucide-react/dist/lucide-react.d.ts"]
+    }
+  },
+  "include": ["src/types.ts", "src/logic.ts", "src/ui.tsx"]
+}
