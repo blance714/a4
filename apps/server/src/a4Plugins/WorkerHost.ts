@@ -15,8 +15,22 @@ import type {
   A4FetchInit,
   A4FetchResponse,
   A4ForkHeadInput,
+  A4HarnessInstructionPatch,
+  A4HarnessSessionRule,
   A4InvocationContext,
+  A4JsonObject,
+  A4McpCatalogPatch,
+  A4McpCatalogRule,
+  A4McpExecutionEvent,
+  A4McpObserveDescriptor,
+  A4McpOperationName,
+  A4McpTextBlock,
+  A4McpTextTransformDescriptor,
+  A4McpTextView,
+  A4McpToolRegistrationDescriptor,
+  A4McpToolResult,
   A4MutationOutcome,
+  A4PluginContributionsSnapshot,
   A4PluginLogger,
   A4PluginRpcInput,
   A4RewindByTimestampInput,
@@ -64,12 +78,38 @@ export interface A4WorkerCallScope {
   readonly callWriteRoots?: ReadonlyArray<string>;
 }
 
+export type A4McpOperationExecutor = (
+  operation: A4McpOperationName,
+  payload: A4JsonObject,
+) => Promise<unknown>;
+
+export interface A4RunMcpToolInput {
+  readonly name: string;
+  readonly input: A4JsonObject;
+  readonly deadlineMs: number;
+  readonly allowedOperations: ReadonlyArray<A4McpOperationName>;
+  readonly signal?: AbortSignal;
+  readonly onOperation: A4McpOperationExecutor;
+}
+
+export interface A4RunTransformModelTextInput {
+  readonly handlerId: string;
+  readonly view: A4McpTextView;
+  readonly timeoutMs?: number;
+}
+
+export interface A4RunObserveExecutionInput {
+  readonly handlerId: string;
+  readonly event: A4McpExecutionEvent;
+}
+
 export interface A4PluginWorkerRegistrations {
   readonly rewindDrivers: ReadonlyArray<string>;
   readonly forkDrivers: ReadonlyArray<string>;
   readonly beforeSpawnDrivers: ReadonlyArray<string>;
   readonly hasAcpInstructionsHandler: boolean;
   readonly rpcMethods?: ReadonlyArray<string>;
+  readonly contributions: A4PluginContributionsSnapshot;
 }
 
 export interface A4PluginWorkerHost {
@@ -97,6 +137,11 @@ export interface A4PluginWorkerHost {
     scope?: A4WorkerCallScope,
   ) => Promise<A4AcpInstructionsOutput>;
   readonly runPluginRpc: (input: A4PluginRpcInput, scope?: A4WorkerCallScope) => Promise<unknown>;
+  readonly runMcpTool: (input: A4RunMcpToolInput) => Promise<A4McpToolResult>;
+  readonly runTransformModelText: (
+    input: A4RunTransformModelTextInput,
+  ) => Promise<ReadonlyArray<A4McpTextBlock>>;
+  readonly runObserveExecution: (input: A4RunObserveExecutionInput) => void;
 }
 
 interface RootAlias {
@@ -120,14 +165,25 @@ interface PendingTeardown {
   readonly resolve: () => void;
 }
 
+type WorkerLane = "primary" | "tool";
+
+interface ActiveMcpInvocation {
+  readonly allowedOperations: ReadonlySet<string>;
+  readonly onOperation: A4McpOperationExecutor;
+  readonly isAborted: () => boolean;
+  readonly deadlineAtMs: number;
+}
+
 interface WorkerGeneration {
   readonly id: number;
+  readonly lane: WorkerLane;
   readonly worker: NodeWorkerThreads.Worker;
   readonly sqliteReadRoots: ReadonlySet<string>;
   readonly sqliteWriteRoots: ReadonlySet<string>;
   readonly fsAllowedReadRoots: ReadonlyArray<string>;
   readonly fsAllowedWriteRoots: ReadonlyArray<string>;
   readonly pendingCalls: Map<number, PendingHookCall>;
+  readonly activeMcpInvocations: Map<string, ActiveMcpInvocation>;
   readonly idleWaiters: Array<() => void>;
   pendingTeardown: PendingTeardown | undefined;
   inFlightCount: number;
@@ -137,8 +193,22 @@ interface WorkerGeneration {
 const DEFAULT_SETUP_TIMEOUT_MS = 3000;
 const DEFAULT_TRANSFORM_TIMEOUT_MS = 3000;
 const DEFAULT_MUTATION_TIMEOUT_MS = 15000;
+const DEFAULT_TEXT_TRANSFORM_TIMEOUT_MS = 1500;
+const TOOL_CANCEL_GRACE_MS = 500;
+const MIN_TOOL_DEADLINE_MS = 1000;
+const MAX_TOOL_DEADLINE_MS = 300_000;
 const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3;
 const DEFAULT_MAX_OLD_GENERATION_SIZE_MB = 64;
+
+const EMPTY_CONTRIBUTIONS: A4PluginContributionsSnapshot = {
+  sessionDefaults: [],
+  instructionPatches: [],
+  catalogRules: [],
+  catalogPatches: [],
+  tools: [],
+  textTransforms: [],
+  observers: [],
+};
 
 const EMPTY_REGISTRATIONS: A4PluginWorkerRegistrations = {
   rewindDrivers: [],
@@ -146,6 +216,7 @@ const EMPTY_REGISTRATIONS: A4PluginWorkerRegistrations = {
   beforeSpawnDrivers: [],
   hasAcpInstructionsHandler: false,
   rpcMethods: [],
+  contributions: EMPTY_CONTRIBUTIONS,
 };
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -222,6 +293,73 @@ function isFetchInit(value: unknown): value is A4FetchInit {
   return isPlainRecord(value);
 }
 
+function parseContributions(raw: unknown): A4PluginContributionsSnapshot {
+  if (!isPlainRecord(raw)) {
+    return EMPTY_CONTRIBUTIONS;
+  }
+  const sessionDefaults = Array.isArray(raw.sessionDefaults)
+    ? (raw.sessionDefaults.filter(
+        (item): item is Record<string, unknown> =>
+          isPlainRecord(item) && typeof item.id === "string" && isPlainRecord(item.skills),
+      ) as unknown as ReadonlyArray<A4HarnessSessionRule>)
+    : [];
+  const instructionPatches = Array.isArray(raw.instructionPatches)
+    ? (raw.instructionPatches.filter(
+        (item): item is Record<string, unknown> =>
+          isPlainRecord(item) &&
+          typeof item.id === "string" &&
+          typeof item.section === "string" &&
+          typeof item.action === "string",
+      ) as unknown as ReadonlyArray<A4HarnessInstructionPatch>)
+    : [];
+  const catalogRules = Array.isArray(raw.catalogRules)
+    ? (raw.catalogRules.filter(
+        (item): item is Record<string, unknown> =>
+          isPlainRecord(item) &&
+          typeof item.id === "string" &&
+          typeof item.visibility === "string" &&
+          (Array.isArray(item.match) || isPlainRecord(item.match)),
+      ) as unknown as ReadonlyArray<A4McpCatalogRule>)
+    : [];
+  const catalogPatches = Array.isArray(raw.catalogPatches)
+    ? (raw.catalogPatches.filter(
+        (item): item is Record<string, unknown> =>
+          isPlainRecord(item) &&
+          typeof item.id === "string" &&
+          (Array.isArray(item.match) || isPlainRecord(item.match)),
+      ) as unknown as ReadonlyArray<A4McpCatalogPatch>)
+    : [];
+  const tools = Array.isArray(raw.tools)
+    ? (raw.tools.filter(
+        (item) =>
+          isPlainRecord(item) &&
+          typeof item.name === "string" &&
+          typeof item.description === "string" &&
+          isPlainRecord(item.inputSchema) &&
+          isPlainRecord(item.outputSchema),
+      ) as unknown as ReadonlyArray<A4McpToolRegistrationDescriptor>)
+    : [];
+  const textTransforms = Array.isArray(raw.textTransforms)
+    ? (raw.textTransforms.filter(
+        (item) => isPlainRecord(item) && typeof item.id === "string" && Array.isArray(item.match),
+      ) as unknown as ReadonlyArray<A4McpTextTransformDescriptor>)
+    : [];
+  const observers = Array.isArray(raw.observers)
+    ? (raw.observers.filter(
+        (item) => isPlainRecord(item) && typeof item.id === "string" && Array.isArray(item.match),
+      ) as unknown as ReadonlyArray<A4McpObserveDescriptor>)
+    : [];
+  return {
+    sessionDefaults,
+    instructionPatches,
+    catalogRules,
+    catalogPatches,
+    tools,
+    textTransforms,
+    observers,
+  };
+}
+
 function parseRegistrations(raw: unknown): A4PluginWorkerRegistrations {
   if (!isPlainRecord(raw)) {
     return EMPTY_REGISTRATIONS;
@@ -234,7 +372,60 @@ function parseRegistrations(raw: unknown): A4PluginWorkerRegistrations {
     beforeSpawnDrivers: toStringList(raw.beforeSpawnDrivers),
     hasAcpInstructionsHandler: raw.hasAcpInstructionsHandler === true,
     rpcMethods: toStringList(raw.rpcMethods),
+    contributions: parseContributions(raw.contributions),
   };
+}
+
+function parseMcpToolResult(raw: unknown): A4McpToolResult {
+  if (!isPlainRecord(raw) || typeof raw.ok !== "boolean") {
+    return {
+      ok: false,
+      code: "invalid_tool_result",
+      message: "Plugin tool returned an invalid result",
+    };
+  }
+  if (raw.ok) {
+    if (!isPlainRecord(raw.data)) {
+      return {
+        ok: false,
+        code: "invalid_tool_result",
+        message: "Plugin tool ok result must include a JSON object data payload",
+      };
+    }
+    return { ok: true, data: raw.data as A4JsonObject };
+  }
+  return {
+    ok: false,
+    message:
+      typeof raw.message === "string" && raw.message.length > 0
+        ? raw.message
+        : "Plugin tool failed",
+    ...(typeof raw.code === "string" && raw.code.length > 0 ? { code: raw.code } : {}),
+  };
+}
+
+function parseTransformedTextBlocks(
+  raw: unknown,
+  originalBlocks: ReadonlyArray<A4McpTextBlock>,
+): ReadonlyArray<A4McpTextBlock> {
+  if (!Array.isArray(raw)) {
+    return originalBlocks;
+  }
+  const allowedIds = new Set(originalBlocks.map((block) => block.id));
+  const replacements = new Map<string, string>();
+  for (const item of raw) {
+    if (!isPlainRecord(item) || typeof item.id !== "string" || typeof item.text !== "string") {
+      return originalBlocks;
+    }
+    if (!allowedIds.has(item.id) || replacements.has(item.id)) {
+      return originalBlocks;
+    }
+    replacements.set(item.id, item.text);
+  }
+  return originalBlocks.map((block) => {
+    const replacement = replacements.get(block.id);
+    return replacement === undefined ? block : { id: block.id, text: replacement };
+  });
 }
 
 function parseMutationOutcome(raw: unknown, fallbackOperationId: string): A4MutationOutcome {
@@ -444,6 +635,8 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
   let registrations: A4PluginWorkerRegistrations = EMPTY_REGISTRATIONS;
   let activeGeneration: WorkerGeneration | undefined;
   let transitionPromise: Promise<WorkerGeneration> | undefined;
+  let toolGeneration: WorkerGeneration | undefined;
+  let toolTransitionPromise: Promise<WorkerGeneration> | undefined;
   let disposePromise: Promise<void> | undefined;
   let disposed = false;
   let nextGenerationId = 1;
@@ -516,6 +709,10 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
     if (activeGeneration === gen) {
       activeGeneration = undefined;
     }
+    if (toolGeneration === gen) {
+      toolGeneration = undefined;
+    }
+    gen.activeMcpInvocations.clear();
     if (!gen.alive) {
       return;
     }
@@ -558,6 +755,19 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
     const args = Array.isArray(msg.args) ? msg.args : [];
     const callId = typeof msg.callId === "number" ? msg.callId : undefined;
     if (rpcId === undefined) return;
+
+    if (gen.lane === "tool") {
+      if (gen.alive) {
+        sendWorkerMessage(gen.worker, {
+          type: "host_rpc_result",
+          rpcId,
+          ok: false,
+          errorCode: "ERR_ACCESS_DENIED",
+          errorMessage: `Ambient host RPC "${method}" is forbidden on the MCP tool lane`,
+        });
+      }
+      return;
+    }
 
     const invocation = callId !== undefined ? gen.pendingCalls.get(callId)?.invocation : undefined;
 
@@ -618,15 +828,90 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
     }
   };
 
-  const spawnWorkerGeneration = async (): Promise<WorkerGeneration> => {
-    const sqliteReadRoots = [...accumulatedReadRoots];
-    const sqliteWriteRoots = [...accumulatedWriteRoots];
-    const fsAllowedReadRoots = [...accumulatedFsReadFlags];
-    const fsAllowedWriteRoots = [...accumulatedFsWriteFlags];
-    const baseRootAliases: Array<RootAlias> = Array.from(
-      accumulatedAliases.entries(),
-      ([raw, canonical]) => ({ raw, canonical }),
-    );
+  const handleMcpOpCall = async (gen: WorkerGeneration, msg: Record<string, unknown>) => {
+    const opCallId = typeof msg.opCallId === "number" ? msg.opCallId : undefined;
+    if (opCallId === undefined) return;
+    const invocationToken = typeof msg.invocationToken === "string" ? msg.invocationToken : "";
+    const operation = typeof msg.operation === "string" ? msg.operation : "";
+    const payload = isPlainRecord(msg.payload) ? (msg.payload as A4JsonObject) : {};
+
+    const active = gen.activeMcpInvocations.get(invocationToken);
+    if (active === undefined) {
+      if (gen.alive) {
+        sendWorkerMessage(gen.worker, {
+          type: "mcp_op_result",
+          opCallId,
+          ok: false,
+          errorCode: "ERR_ACCESS_DENIED",
+          errorMessage: "MCP operation invocation token is invalid or expired",
+        });
+      }
+      return;
+    }
+    if (active.isAborted() || performance.now() >= active.deadlineAtMs) {
+      if (gen.alive) {
+        sendWorkerMessage(gen.worker, {
+          type: "mcp_op_result",
+          opCallId,
+          ok: false,
+          errorCode: "ERR_ABORTED",
+          errorMessage: "MCP tool invocation was cancelled or exceeded its deadline",
+        });
+      }
+      return;
+    }
+    if (!active.allowedOperations.has(operation)) {
+      if (gen.alive) {
+        sendWorkerMessage(gen.worker, {
+          type: "mcp_op_result",
+          opCallId,
+          ok: false,
+          errorCode: "ERR_ACCESS_DENIED",
+          errorMessage: `Operation "${operation}" is not authorized for this tool invocation`,
+        });
+      }
+      return;
+    }
+
+    try {
+      const value = await active.onOperation(operation as A4McpOperationName, payload);
+      if (gen.alive) {
+        sendWorkerMessage(gen.worker, {
+          type: "mcp_op_result",
+          opCallId,
+          ok: true,
+          value,
+        });
+      }
+    } catch (error) {
+      if (gen.alive) {
+        const errorCode =
+          isPlainRecord(error) && typeof error.code === "string" ? error.code : undefined;
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        sendWorkerMessage(gen.worker, {
+          type: "mcp_op_result",
+          opCallId,
+          ok: false,
+          errorCode,
+          errorMessage,
+        });
+      }
+    }
+  };
+
+  const spawnWorkerGeneration = async (lane: WorkerLane = "primary"): Promise<WorkerGeneration> => {
+    const isToolLane = lane === "tool";
+    const sqliteReadRoots = isToolLane ? [] : [...accumulatedReadRoots];
+    const sqliteWriteRoots = isToolLane ? [] : [...accumulatedWriteRoots];
+    const fsAllowedReadRoots = isToolLane
+      ? Array.from(new Set([canonicalPluginDir, rawPluginDir]))
+      : [...accumulatedFsReadFlags];
+    const fsAllowedWriteRoots = isToolLane ? [] : [...accumulatedFsWriteFlags];
+    const baseRootAliases: Array<RootAlias> = isToolLane
+      ? []
+      : Array.from(accumulatedAliases.entries(), ([raw, canonical]) => ({ raw, canonical }));
+    const rawConfig = await callbacks.getConfig();
+    const frozenConfig = isPlainRecord(rawConfig) ? { ...rawConfig } : {};
 
     const execArgv: Array<string> = ["--no-warnings"];
     if (enableNodePermissionFlag) {
@@ -649,6 +934,8 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
       workerData: {
         pluginId: options.pluginId,
         entryPath: canonicalEntryPath,
+        lane,
+        frozenConfig,
         grantedCapabilities: [...options.grantedCapabilities],
         baseReadRoots: sqliteReadRoots,
         baseWriteRoots: sqliteWriteRoots,
@@ -658,12 +945,14 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
 
     const gen: WorkerGeneration = {
       id: nextGenerationId++,
+      lane,
       worker,
       sqliteReadRoots: new Set(sqliteReadRoots),
       sqliteWriteRoots: new Set(sqliteWriteRoots),
       fsAllowedReadRoots,
       fsAllowedWriteRoots,
       pendingCalls: new Map(),
+      activeMcpInvocations: new Map(),
       idleWaiters: [],
       pendingTeardown: undefined,
       inFlightCount: 0,
@@ -724,6 +1013,10 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
           void handleHostRpc(gen, rawMessage);
           return;
         }
+        case "mcp_op_call": {
+          void handleMcpOpCall(gen, rawMessage);
+          return;
+        }
         case "mutation_stage": {
           const callId = typeof rawMessage.callId === "number" ? rawMessage.callId : undefined;
           if (callId === undefined) return;
@@ -781,6 +1074,10 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
       if (activeGeneration === gen) {
         activeGeneration = undefined;
       }
+      if (toolGeneration === gen) {
+        toolGeneration = undefined;
+      }
+      gen.activeMcpInvocations.clear();
       const err = error instanceof Error ? error : new Error(String(error));
       if (!startupSettled) {
         startupSettled = true;
@@ -795,6 +1092,10 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
       if (activeGeneration === gen) {
         activeGeneration = undefined;
       }
+      if (toolGeneration === gen) {
+        toolGeneration = undefined;
+      }
+      gen.activeMcpInvocations.clear();
       const err = new Error(
         `Plugin "${options.pluginId}" worker exited unexpectedly with code ${exitCode}`,
       );
@@ -822,7 +1123,9 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
           timer.unref?.();
         }),
       ]);
-      registrations = loadedRegistrations;
+      if (lane === "primary") {
+        registrations = loadedRegistrations;
+      }
       return gen;
     } catch (error) {
       gen.alive = false;
@@ -919,6 +1222,34 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
     }
   };
 
+  const ensureToolGeneration = async (): Promise<WorkerGeneration> => {
+    if (toolTransitionPromise !== undefined) {
+      await toolTransitionPromise;
+    }
+    if (disposed) {
+      throw new Error(`Plugin "${options.pluginId}" worker host has been disposed`);
+    }
+    if (toolGeneration !== undefined && toolGeneration.alive) {
+      return toolGeneration;
+    }
+    const runTransition = (async () => {
+      if (disposed) {
+        throw new Error(`Plugin "${options.pluginId}" worker host has been disposed`);
+      }
+      const spawned = await spawnWorkerGeneration("tool");
+      toolGeneration = spawned;
+      return spawned;
+    })();
+    toolTransitionPromise = runTransition;
+    try {
+      return await runTransition;
+    } finally {
+      if (toolTransitionPromise === runTransition) {
+        toolTransitionPromise = undefined;
+      }
+    }
+  };
+
   const prepareCallRoots = (
     scope: A4WorkerCallScope | undefined,
   ): {
@@ -980,11 +1311,23 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
           await transitionPromise;
         } catch {}
       }
-      const current = activeGeneration;
-      if (current !== undefined) {
-        await waitForWorkerIdle(current);
-        await retireWorkerGeneration(current, { runTeardown: true });
+      if (toolTransitionPromise !== undefined) {
+        try {
+          await toolTransitionPromise;
+        } catch {}
       }
+      const primary = activeGeneration;
+      const tool = toolGeneration;
+      await Promise.all([
+        primary !== undefined
+          ? waitForWorkerIdle(primary).then(() =>
+              retireWorkerGeneration(primary, { runTeardown: true }),
+            )
+          : Promise.resolve(),
+        tool !== undefined
+          ? retireWorkerGeneration(tool, { runTeardown: false })
+          : Promise.resolve(),
+      ]);
     })();
     return disposePromise;
   };
@@ -1273,6 +1616,250 @@ export function createA4PluginWorkerHost(options: A4WorkerHostOptions): A4Plugin
         gen.pendingCalls.delete(callId);
         decrementInFlight(gen);
       }
+    },
+
+    runMcpTool: async (input) => {
+      if (disposed) {
+        return {
+          ok: false,
+          code: "plugin_disposed",
+          message: `Plugin "${options.pluginId}" worker host is disposed`,
+        };
+      }
+      if (input.signal?.aborted) {
+        return {
+          ok: false,
+          code: "cancelled",
+          message: `Tool "${input.name}" invocation was cancelled before start`,
+        };
+      }
+
+      const deadlineMs = Math.max(
+        MIN_TOOL_DEADLINE_MS,
+        Math.min(MAX_TOOL_DEADLINE_MS, Math.trunc(input.deadlineMs)),
+      );
+      let gen: WorkerGeneration;
+      try {
+        gen = await ensureToolGeneration();
+      } catch (error) {
+        return {
+          ok: false,
+          code: "worker_unavailable",
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+
+      const callId = nextCallId++;
+      const invocationToken = NodeCrypto.randomBytes(24).toString("hex");
+      const deadlineAtMs = performance.now() + deadlineMs;
+      let aborted = false;
+      gen.inFlightCount += 1;
+      gen.activeMcpInvocations.set(invocationToken, {
+        allowedOperations: new Set(input.allowedOperations),
+        onOperation: input.onOperation,
+        isAborted: () => aborted || input.signal?.aborted === true,
+        deadlineAtMs,
+      });
+
+      const sendCancel = () => {
+        if (!aborted) {
+          aborted = true;
+          if (gen.alive) {
+            try {
+              sendWorkerMessage(gen.worker, { type: "cancel_invocation", invocationToken });
+            } catch {}
+          }
+        }
+      };
+
+      const onAbort = () => {
+        sendCancel();
+      };
+      input.signal?.addEventListener("abort", onAbort, { once: true });
+
+      let softTimer: ReturnType<typeof setTimeout> | undefined;
+      let hardTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const rawResult = await Promise.race([
+          new Promise<unknown>((resolve, reject) => {
+            gen.pendingCalls.set(callId, {
+              callId,
+              invocation: undefined,
+              mutationStage: "none",
+              stageOperationId: undefined,
+              resolve,
+              reject,
+            });
+            sendWorkerMessage(gen.worker, {
+              type: "invoke_hook",
+              callId,
+              hook: "mcp.tools.execute",
+              payload: {
+                name: input.name,
+                input: input.input,
+                invocationToken,
+                deadlineMs,
+                allowedOperations: [...input.allowedOperations],
+              },
+              readRoots: [],
+              writeRoots: [],
+              rootAliases: [],
+            });
+          }),
+          new Promise<never>((_, reject) => {
+            softTimer = setTimeout(() => {
+              sendCancel();
+              hardTimer = setTimeout(() => {
+                reject(
+                  createTimeoutError(
+                    `Plugin "${options.pluginId}" MCP tool "${input.name}" timed out after ${deadlineMs}ms`,
+                  ),
+                );
+              }, TOOL_CANCEL_GRACE_MS);
+              hardTimer.unref?.();
+            }, deadlineMs);
+            softTimer.unref?.();
+          }),
+        ]);
+        return parseMcpToolResult(rawResult);
+      } catch (error) {
+        gen.pendingCalls.delete(callId);
+        if (isTimeoutError(error) || !gen.alive) {
+          // Only retire the isolated tool lane; never disrupt the primary/transform lane.
+          await retireWorkerGeneration(gen, { runTeardown: false });
+        }
+        return {
+          ok: false,
+          code: isTimeoutError(error) ? "timeout" : "tool_execution_error",
+          message: error instanceof Error ? error.message : String(error),
+        };
+      } finally {
+        if (softTimer !== undefined) {
+          clearTimeout(softTimer);
+        }
+        if (hardTimer !== undefined) {
+          clearTimeout(hardTimer);
+        }
+        input.signal?.removeEventListener("abort", onAbort);
+        gen.activeMcpInvocations.delete(invocationToken);
+        gen.pendingCalls.delete(callId);
+        decrementInFlight(gen);
+      }
+    },
+
+    runTransformModelText: async (input) => {
+      const hookKey = "mcp.results.transform";
+      if (disposed || isHookTripped(hookKey)) {
+        return input.view.blocks;
+      }
+      if (!registrations.contributions.textTransforms.some((item) => item.id === input.handlerId)) {
+        return input.view.blocks;
+      }
+
+      let gen: WorkerGeneration;
+      try {
+        gen = await ensureWorkerGeneration([], []);
+      } catch (error) {
+        recordHookFailure(hookKey, error);
+        return input.view.blocks;
+      }
+
+      const timeoutMs = Math.max(
+        100,
+        Math.min(transformTimeoutMs, input.timeoutMs ?? DEFAULT_TEXT_TRANSFORM_TIMEOUT_MS),
+      );
+      const callId = nextCallId++;
+      const invocationToken = NodeCrypto.randomBytes(16).toString("hex");
+      gen.inFlightCount += 1;
+
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const raw = await Promise.race([
+          new Promise<unknown>((resolve, reject) => {
+            gen.pendingCalls.set(callId, {
+              callId,
+              invocation: undefined,
+              mutationStage: "none",
+              stageOperationId: undefined,
+              resolve,
+              reject,
+            });
+            sendWorkerMessage(gen.worker, {
+              type: "invoke_hook",
+              callId,
+              hook: hookKey,
+              payload: {
+                handlerId: input.handlerId,
+                view: input.view,
+                invocationToken,
+              },
+              readRoots: [],
+              writeRoots: [],
+              rootAliases: [],
+            });
+          }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              if (gen.alive) {
+                try {
+                  sendWorkerMessage(gen.worker, { type: "cancel_invocation", invocationToken });
+                } catch {}
+              }
+              reject(
+                createTimeoutError(
+                  `Plugin "${options.pluginId}" transformModelText "${input.handlerId}" timed out after ${timeoutMs}ms`,
+                ),
+              );
+            }, timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+        const parsed = parseTransformedTextBlocks(raw, input.view.blocks);
+        recordHookSuccess(hookKey);
+        return parsed;
+      } catch (error) {
+        gen.pendingCalls.delete(callId);
+        if (isTimeoutError(error) || !gen.alive) {
+          await retireWorkerGeneration(gen, { runTeardown: false });
+        }
+        recordHookFailure(hookKey, error);
+        return input.view.blocks;
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+        gen.pendingCalls.delete(callId);
+        decrementInFlight(gen);
+      }
+    },
+
+    runObserveExecution: (input) => {
+      const hookKey = "mcp.results.observe";
+      if (disposed || isHookTripped(hookKey)) {
+        return;
+      }
+      if (!registrations.contributions.observers.some((item) => item.id === input.handlerId)) {
+        return;
+      }
+      const gen = activeGeneration;
+      if (gen === undefined || !gen.alive) {
+        return;
+      }
+      const callId = nextCallId++;
+      try {
+        sendWorkerMessage(gen.worker, {
+          type: "invoke_hook",
+          callId,
+          hook: hookKey,
+          payload: {
+            handlerId: input.handlerId,
+            event: input.event,
+          },
+          readRoots: [],
+          writeRoots: [],
+          rootAliases: [],
+        });
+      } catch {}
     },
   };
 }

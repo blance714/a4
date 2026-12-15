@@ -48,6 +48,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import {
@@ -113,6 +114,13 @@ import * as WorktreeHandlers from "./toolkits/worktree/handlers.ts";
 import { WorktreeToolkit } from "./toolkits/worktree/tools.ts";
 import * as WorktreeMcpService from "./WorktreeMcpService.ts";
 import * as PullRequestsHandlers from "./toolkits/pullRequests/handlers.ts";
+import { createA4McpInvocationBridge } from "../a4Plugins/McpOperationsBridge.ts";
+import {
+  getActiveA4McpPluginManager,
+  setA4BaseMcpToolsProvider,
+  validatePluginObjectPayload,
+} from "../a4Plugins/McpPluginRuntime.ts";
+import type { A4JsonObject, A4McpTextBlock } from "../a4Plugins/PluginTypes.ts";
 import * as ToolSearchHandlers from "./toolkits/toolSearch/handlers.ts";
 import { ToolSearchToolkit } from "./toolkits/toolSearch/tools.ts";
 import { PullRequestsToolkit } from "./toolkits/pullRequests/tools.ts";
@@ -1557,6 +1565,127 @@ const provideRegistrationServices = <Services>() =>
   );
 
 /**
+ * Runs plugin `transformModelText` (text blocks only, fail-open, preserving structuredContent and
+ * binary blocks) and non-blocking `observeExecution` once per leaf tool call, strictly outside
+ * `withToolResultCapture` so canonical results are captured before model-facing compaction.
+ */
+const withPluginResultTransform = Effect.fn("McpHttpServer.withPluginResultTransform")(function* <
+  A,
+  E,
+  R,
+>(registration: Effect.Effect<A, E, R>) {
+  const server = yield* McpServer.McpServer;
+  const exposureOpt = yield* Effect.serviceOption(McpToolExposure.McpToolExposure);
+  const transformingServer = McpServer.McpServer.of({
+    ...server,
+    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
+      const toolName = options.tool.name;
+      if (toolName === McpToolExposure.TOOL_SEARCH || toolName === McpToolExposure.TOOL_CALL) {
+        return server.addTool(options);
+      }
+      return server.addTool({
+        ...options,
+        handle: Effect.fnUntraced(function* (payload) {
+          const startedAt = performance.now();
+          const exit = yield* Effect.exit(options.handle(payload));
+          const durationMs = Math.max(0, Math.round(performance.now() - startedAt));
+          const scope = Option.getOrUndefined(
+            yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+          );
+          const manager = getActiveA4McpPluginManager();
+          const catalog =
+            scope?.thread !== undefined && Option.isSome(exposureOpt)
+              ? exposureOpt.value.resolveCatalog(scope, scope.toolExposure)
+              : undefined;
+
+          if (manager !== undefined && catalog !== undefined) {
+            const observers = catalog.observersByTool.get(toolName);
+            if (observers !== undefined && observers.length > 0) {
+              const outcome =
+                exit._tag === "Success"
+                  ? isCallToolResult(exit.value) && exit.value.isError === true
+                    ? "error"
+                    : "success"
+                  : Cause.hasInterruptsOnly(exit.cause)
+                    ? "cancelled"
+                    : "error";
+              for (const obs of observers) {
+                manager.runObserveExecution({
+                  pluginId: obs.pluginId,
+                  handlerId: obs.handlerId,
+                  event: { name: toolName, outcome, durationMs },
+                });
+              }
+            }
+          }
+
+          if (exit._tag === "Failure") {
+            return yield* Effect.failCause(exit.cause);
+          }
+
+          const rawResult = exit.value;
+          if (
+            manager === undefined ||
+            catalog === undefined ||
+            !isCallToolResult(rawResult) ||
+            rawResult.isError === true
+          ) {
+            return rawResult;
+          }
+
+          const transforms = catalog.textTransformsByTool.get(toolName);
+          if (transforms === undefined || transforms.length === 0) {
+            return rawResult;
+          }
+
+          const initialBlocks: Array<A4McpTextBlock> = [];
+          for (let idx = 0; idx < rawResult.content.length; idx += 1) {
+            const block = rawResult.content[idx];
+            if (block !== undefined && block.type === "text") {
+              initialBlocks.push({ id: String(idx), text: block.text });
+            }
+          }
+          if (initialBlocks.length === 0) {
+            return rawResult;
+          }
+
+          let currentBlocks: ReadonlyArray<A4McpTextBlock> = initialBlocks;
+          for (const tx of transforms) {
+            currentBlocks = yield* Effect.promise(() =>
+              manager
+                .runTransformModelText({
+                  pluginId: tx.pluginId,
+                  handlerId: tx.handlerId,
+                  view: { name: toolName, blocks: currentBlocks },
+                })
+                .catch(() => currentBlocks),
+            );
+          }
+
+          const byId = new Map(currentBlocks.map((b) => [b.id, b.text]));
+          let changed = false;
+          const nextContent = rawResult.content.map((block, idx) => {
+            if (block.type !== "text") return block;
+            const replaced = byId.get(String(idx));
+            if (replaced === undefined || replaced === block.text) return block;
+            changed = true;
+            return { ...block, text: replaced };
+          });
+          if (!changed) {
+            return rawResult;
+          }
+          return new McpSchema.CallToolResult({
+            ...rawResult,
+            content: nextContent,
+          });
+        }),
+      });
+    }),
+  });
+  return yield* registration.pipe(Effect.provideService(McpServer.McpServer, transformingServer));
+});
+
+/**
  * Tools declare their handler services as request-level dependencies. Those
  * built with the server are provided here; `McpInvocationContext` is left to
  * the transport, whose auth middleware resolves it per request.
@@ -1567,10 +1696,15 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
 ) =>
   Layer.effectDiscard(
     withToolAnalytics(
-      withToolResultCapture(
-        withToolSpans(
-          withClientInput(
-            withAdvertisedSchemas(toolkit, McpServer.registerToolkit(decodeAsAdvertised(toolkit))),
+      withPluginResultTransform(
+        withToolResultCapture(
+          withToolSpans(
+            withClientInput(
+              withAdvertisedSchemas(
+                toolkit,
+                McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+              ),
+            ),
           ),
         ),
       ),
@@ -1600,9 +1734,9 @@ const imageToolRegistration = <Tools extends Record<string, Tool.Any>, A, E, R, 
   register: Effect.Effect<A, E, R>,
   handlers: McpToolAccess.HandlersLayer<Tools, EX, RX> & RequirePresentation<Tools>,
 ) =>
-  Layer.effectDiscard(withToolAnalytics(withToolResultCapture(withToolSpans(register)))).pipe(
-    Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)),
-  );
+  Layer.effectDiscard(
+    withToolAnalytics(withPluginResultTransform(withToolResultCapture(withToolSpans(register)))),
+  ).pipe(Layer.provide(McpToolAccess.HandlersLayer.layer(handlers)));
 
 export const layerHtmlToolkit = Layer.mergeAll(
   servedToolkitRegistration(HtmlRenderToolkit, HtmlHandlers.layerRender),
@@ -1782,15 +1916,16 @@ const layerToolExposure = Layer.effect(
   McpToolExposure.McpToolExposure,
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
-    return McpToolExposure.make(
-      () =>
-        server.tools.map(({ tool, annotations }) => ({
-          name: tool.name,
-          description: tool.description ?? "",
-          inputSchema: tool.inputSchema,
-          isEnabled: () => isToolRegistrationEnabled(annotations),
-        })),
-      () => server.notifications["notifications/tools/list_changed"]({}),
+    const readBaseTools = () =>
+      server.tools.map(({ tool, annotations }) => ({
+        name: tool.name,
+        description: tool.description ?? "",
+        inputSchema: tool.inputSchema,
+        isEnabled: () => isToolRegistrationEnabled(annotations),
+      }));
+    setA4BaseMcpToolsProvider(readBaseTools);
+    return McpToolExposure.make(readBaseTools, () =>
+      server.notifications["notifications/tools/list_changed"]({}),
     );
   }),
 );
@@ -1912,19 +2047,29 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
                 McpSchema.InternalError | McpSchema.InvalidParams
               > => {
                 if (isMcpInvalidParams(error)) {
+                  const exposureOpt = Context.getOrUndefined(
+                    fiber.context,
+                    McpToolExposure.McpToolExposure,
+                  );
+                  const catalog = exposureOpt?.resolveCatalog(invocation, invocation.toolExposure);
+                  const compiledEntry = catalog?.toolsByName.get(name);
                   const entry = server.tools.find(
                     (candidate) =>
                       candidate.tool.name === name &&
                       isToolRegistrationEnabled(candidate.annotations, client.initializePayload),
                   );
-                  if (entry !== undefined) {
+                  const expectedSchema =
+                    compiledEntry !== undefined
+                      ? compiledEntry.inputSchema
+                      : entry?.tool.inputSchema;
+                  if (expectedSchema !== undefined) {
                     return Effect.succeed(
                       new McpSchema.CallToolResult({
                         isError: true,
                         content: [
                           {
                             type: "text",
-                            text: `${error.message}\nExpected inputSchema: ${encodeJsonText(entry.tool.inputSchema)}`,
+                            text: `${error.message}\nExpected inputSchema: ${encodeJsonText(expectedSchema)}`,
                           },
                         ],
                       }),
@@ -1955,20 +2100,34 @@ const layerDeferredListing = McpServer.visibility(
     // Untraced: it runs once per tool on every list request.
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
-      const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
-      if (
-        providerSessionId !== undefined &&
-        headers[MCP_DIRECT_TOOLS_HEADER]?.trim() === "1" &&
-        !CODEX_DIRECT_ONLY_T3_TOOL_SET.has(target)
-      ) {
-        return false;
-      }
+      const scopeOpt = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      const scope = Option.getOrUndefined(scopeOpt);
+      const threadScope = scope?.thread;
+      const providerSessionId = threadScope?.providerSessionId;
       const mode = parseMcpToolExposureMode(headers[MCP_TOOL_EXPOSURE_HEADER]);
+      const catalog =
+        providerSessionId !== undefined ? exposure.resolveCatalog(scope, mode) : undefined;
+      if (providerSessionId !== undefined && headers[MCP_DIRECT_TOOLS_HEADER]?.trim() === "1") {
+        if (catalog !== undefined) {
+          const compiled = catalog.toolsByName.get(target);
+          if (compiled !== undefined) {
+            if (compiled.visibility === "hidden") return false;
+            if (compiled.visibility === "eager") return true;
+          }
+        }
+        return CODEX_DIRECT_ONLY_T3_TOOL_SET.has(target);
+      }
       if (mode === undefined || providerSessionId === undefined) {
+        if (catalog !== undefined) {
+          const compiled = catalog.toolsByName.get(target);
+          if (compiled?.visibility === "hidden") return false;
+        }
         return target !== McpToolExposure.TOOL_SEARCH && target !== McpToolExposure.TOOL_CALL;
       }
-      return exposure.isListed(providerSessionId, target, mode);
+      return exposure.isListed(providerSessionId, target, mode, {
+        subagent: threadScope?.subagent === true,
+        catalog,
+      });
     });
   }),
   { global: true },
@@ -2042,8 +2201,189 @@ export const layerMilestoneEvents = Layer.effectDiscard(
   Layer.provide(layerWebhookTransport),
 );
 
+/**
+ * Dynamic, opinion-free MCP tool source for A4 plugins declaring `mcp.tools.register`.
+ * Hidden from outside clients; runs strictly in the plugin's isolated tool lane with checked host syscalls.
+ */
+const registerA4PluginTools = Effect.fn("McpHttpServer.registerA4PluginTools")(function* () {
+  const server = yield* McpServer.McpServer;
+  const exposure = yield* McpToolExposure.McpToolExposure;
+  const orchestratorMcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+  const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+  const projectService = yield* ProjectService.ProjectService;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const mcpSessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+
+  yield* server.addToolSource({
+    owns: (name) => {
+      const manager = getActiveA4McpPluginManager();
+      if (manager === undefined) return false;
+      if (name === McpToolExposure.TOOL_SEARCH || name === McpToolExposure.TOOL_CALL) {
+        return false;
+      }
+      if (server.tools.some((entry) => entry.tool.name === name)) {
+        return false;
+      }
+      return manager
+        .getPluginContributions()
+        .some((entry) => entry.contributions.tools.some((tool) => tool.name === name));
+    },
+    list: Effect.gen(function* () {
+      const scope = Option.getOrUndefined(
+        yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+      );
+      if (scope?.thread === undefined) {
+        return [];
+      }
+      const catalog = exposure.resolveCatalog(scope, scope.toolExposure);
+      if (catalog === undefined) {
+        return [];
+      }
+      const listed: Array<McpSchema.Tool> = [];
+      for (const compiled of catalog.tools) {
+        if (compiled.source !== "plugin" || compiled.pluginTool === undefined) continue;
+        if (compiled.visibility === "hidden") continue;
+        listed.push(
+          new McpSchema.Tool({
+            name: compiled.name,
+            description: compiled.description,
+            inputSchema: compiled.inputSchema as Record<string, unknown>,
+            annotations: compiled.pluginTool.annotations,
+          }),
+        );
+      }
+      return listed;
+    }),
+    call: Effect.fn("McpHttpServer.callPluginTool")(function* (name, rawArgs) {
+      const scope = Option.getOrUndefined(
+        yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+      );
+      if (scope?.thread === undefined) {
+        return yield* new Cause.NoSuchElementError();
+      }
+      const manager = getActiveA4McpPluginManager();
+      const catalog = exposure.resolveCatalog(scope, scope.toolExposure);
+      const binding = catalog?.pluginToolsByName.get(name);
+      if (manager === undefined || binding === undefined) {
+        return yield* new Cause.NoSuchElementError();
+      }
+
+      const argsObj =
+        rawArgs !== undefined &&
+        rawArgs !== null &&
+        typeof rawArgs === "object" &&
+        !Array.isArray(rawArgs)
+          ? (rawArgs as A4JsonObject)
+          : {};
+      const inputCheck = validatePluginObjectPayload(
+        argsObj,
+        binding.descriptor.inputSchema,
+        "arguments",
+      );
+      if (!inputCheck.ok) {
+        return yield* new McpSchema.InvalidParams({ message: inputCheck.message });
+      }
+
+      const currentContext = yield* Effect.context<never>();
+      const runBridgeEffect = Effect.runPromiseWith(currentContext);
+      const bridge = createA4McpInvocationBridge({
+        deps: {
+          orchestratorMcp,
+          threadManagement,
+          providerRegistry,
+          projectService,
+          serverSettings,
+          fs,
+          path,
+        },
+        scope,
+        pluginId: binding.pluginId,
+        allowRemoteDelegation: binding.allowRemoteDelegation,
+        deadlineMs: binding.effectiveDeadlineMs,
+        runEffect: (effect) => runBridgeEffect(effect),
+      });
+
+      const thread = scope.thread;
+      const epoch = Option.isSome(mcpSessions)
+        ? yield* mcpSessions.value.toolResultEpoch(thread.threadId)
+        : undefined;
+
+      const rawToolResult = yield* Effect.tryPromise({
+        try: (signal) =>
+          manager.runMcpTool({
+            pluginId: binding.pluginId,
+            name,
+            input: argsObj,
+            deadlineMs: binding.effectiveDeadlineMs,
+            allowedOperations: binding.allowedOperations,
+            signal,
+            onOperation: bridge.onOperation,
+          }),
+        catch: (error) =>
+          new McpSchema.InternalError({
+            message: error instanceof Error ? error.message : String(error),
+          }),
+      }).pipe(
+        Effect.onInterrupt(() => bridge.cleanupOnFailure()),
+        Effect.tapError(() => bridge.cleanupOnFailure()),
+      );
+
+      let finalResult = rawToolResult;
+      if (finalResult.ok) {
+        const outputCheck = validatePluginObjectPayload(
+          finalResult.data,
+          binding.descriptor.outputSchema,
+          "result",
+        );
+        if (!outputCheck.ok) {
+          yield* bridge.cleanupOnFailure();
+          finalResult = {
+            ok: false,
+            code: "output_schema_mismatch",
+            message: `Plugin tool "${name}" returned data failing its declared outputSchema: ${outputCheck.message}`,
+          };
+        }
+      }
+
+      yield* bridge.settleAfterToolResult(finalResult);
+
+      const callResult = finalResult.ok
+        ? new McpSchema.CallToolResult({
+            content: [{ type: "text", text: encodeJsonText(finalResult.data) }],
+            structuredContent: finalResult.data,
+          })
+        : new McpSchema.CallToolResult({
+            isError: true,
+            content: [{ type: "text", text: finalResult.message }],
+          });
+
+      if (Option.isSome(mcpSessions)) {
+        const captured = finalResult.ok
+          ? compactT3McpToolOutput(name, callResult)
+          : { isError: true };
+        if (captured !== undefined) {
+          yield* mcpSessions.value.recordToolResult(thread.threadId, name, argsObj, captured, {
+            providerSessionId: thread.providerSessionId,
+            epoch,
+          });
+        }
+      }
+
+      return callResult;
+    }),
+  });
+});
+
+const layerA4PluginTools = Layer.effectDiscard(registerA4PluginTools()).pipe(
+  Layer.provide(OrchestratorMcpService.layer),
+);
+
 export const layer = layerMcpTransport(
-  Layer.mergeAll(layerTools, layerToolSearch, layerMilestoneEvents).pipe(
+  Layer.mergeAll(layerTools, layerToolSearch, layerA4PluginTools, layerMilestoneEvents).pipe(
+    Layer.provide(layerToolExposure),
     Layer.provide(ToolFailures.layer),
   ),
 );

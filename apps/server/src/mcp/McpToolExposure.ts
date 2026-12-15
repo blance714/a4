@@ -1,6 +1,14 @@
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+
+import type {
+  A4CatalogSessionContext,
+  EffectiveMcpCatalog,
+} from "../a4Plugins/McpCatalogCompiler.ts";
+import { compileA4CatalogForSession } from "../a4Plugins/McpPluginRuntime.ts";
+import type { McpInvocationScope } from "./McpInvocationContext.ts";
 
 export const TOOL_SEARCH = "tool_search";
 export const TOOL_CALL = "tool_call";
@@ -57,24 +65,15 @@ export interface ListedTool {
 export interface SearchableTool {
   readonly name: string;
   readonly description: string;
+  readonly canonicalDescription?: string;
   readonly inputSchema: unknown;
   readonly isEnabled?: () => boolean;
 }
 
-const DOMAIN_TOOL_GUIDANCE: Readonly<Partial<Record<DeferredToolCatalogFamily, string>>> = {
-  preview:
-    "Browser (`preview_*`): call `preview_status` first, then `preview_open` only if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if `preview_open` says unsupported, the user asks, or 2 preview calls fail on one step (quote the error). Close any tab you opened before replying unless the user asked for it or uses it.",
-  device:
-    "Devices (`device_*`): 1) `device_list` unless you have `hostId` and `deviceId`; 2) `device_open(hostId, deviceId)` -> run its returned bound `agent-device` command for every app launch/relaunch, deep link, tap, text entry, alert, setting, screenshot, and recording (`open <app>` first; re-call `device_open` if lost); 3) `device_screenshot` to view. Never drive UI via `xcrun simctl`, `idb`, `adb`, ssh, or wrappers (fine for builds, installs, sync, Metro, port forwards, logs, test runners, `simctl addmedia`/keychain). On rejected/stale selectors retry another bound approach; after 2 ineffective inputs report and move on. On other failures quote the error and follow its advice once without reusing/closing another session unasked; when delegating device work pass `hostId` & `deviceId` and require `device_open`.",
-  visuals:
-    "Visuals (`html_preview` / `html_render`): pass an HTML file path or inline HTML to `html_preview` first, then `html_render` with its `contentHeight` (do not announce or restate the rendered page; never start a server). Leave `html`, `body`, and the outer element with no background color, outer border, or side padding; never use `vh` or `height:100%`; use `:root` theme CSS variables (`--foreground`, `--card`, `--border`, `--secondary`, `--chart-1..6`, `--radius`, `--font-sans`, `--font-mono`). For an image to post or send elsewhere, output a `.png` file path instead of `html_render`.",
-  thread:
-    "Threads (`t3_thread_*` / `create_threads`): launch new top-level threads only when the user explicitly asks ('subagent', 'delegate', and 'parallel' never mean one). For a worktree thread set `workspaceStrategy`: honor a requested base; independent work uses default `remote/branch` with `startFromOrigin:true` (or local default if no remote); unpublished commits or dependent work use local base; omitting `workspaceStrategy` targets project root, not your worktree. Read any given thread id with `t3_thread_read` first; settle threads with `t3_thread_organize`; mention threads by their `link` verbatim.",
-  auth_env:
-    "Secrets & environments: call `request_secret` for any login, token, PIN, pairing code, or sudo password only the user can give (never ask in chat; for `sudo -n <cmd>`, use `delivery:'file'` and run `sudo -S -p '' <cmd> < \"$file\"`). Use `t3_environment_links` to list other machines (pass `environmentId` to act there; `t3_thread_handoff` moves this thread; `t3_environment_link` with a `hint` pairs an unlinked machine; never ask pairing codes in chat). Use `t3_mcp_server_update` to add or edit T3 MCP servers, never `settings.json`.",
-  automation:
-    "Scheduled tasks (`schedule_task`): pass `schedule` as a structured object (`{type:'interval',everyMs}`, `{type:'fixed_time',timeOfDay,weekdays?}`, `{type:'once',runAt}`, or `{type:'webhook'}`). When asked only to schedule, call `schedule_task` without executing its prompt now, and report the returned next run time or `webhookUrl`.",
-};
+export interface SearchWithGuidanceResult {
+  readonly tools: ReadonlyArray<ListedTool>;
+  readonly guidance?: string;
+}
 
 export class McpToolExposure extends Context.Service<
   McpToolExposure,
@@ -83,18 +82,43 @@ export class McpToolExposure extends Context.Service<
     readonly search: (
       providerSessionId: string,
       query: string,
-      options?: { readonly mode?: McpToolExposureMode | undefined },
+      options?: {
+        readonly mode?: McpToolExposureMode | undefined;
+        readonly catalog?: EffectiveMcpCatalog | undefined;
+      },
     ) => Effect.Effect<ReadonlyArray<ListedTool>>;
-    /** Returns domain usage manuals once per session for matched deferred tool families. */
+    /** Searches and attaches plugin-contributed JIT guidance within the 8 KB proxy budget. */
+    readonly searchWithGuidance: (
+      providerSessionId: string,
+      query: string,
+      options?: {
+        readonly mode?: McpToolExposureMode | undefined;
+        readonly catalog?: EffectiveMcpCatalog | undefined;
+      },
+    ) => Effect.Effect<SearchWithGuidanceResult>;
+    /** Returns plugin-contributed guidance once per session for matched tools. */
     readonly takeGuidance: (
       providerSessionId: string,
       matchedTools: ReadonlyArray<Pick<ListedTool, "name">>,
+      options?: {
+        readonly catalog?: EffectiveMcpCatalog | undefined;
+        readonly maxBytes?: number | undefined;
+      },
     ) => string | undefined;
     readonly isListed: (
       providerSessionId: string,
       tool: string,
       mode?: McpToolExposureMode,
+      options?: {
+        readonly subagent?: boolean | undefined;
+        readonly catalog?: EffectiveMcpCatalog | undefined;
+      },
     ) => boolean;
+    /** Compiles the active plugin catalog for an authenticated thread scope, or undefined when plugins contribute nothing. */
+    readonly resolveCatalog: (
+      scope: McpInvocationScope | undefined,
+      mode?: McpToolExposureMode,
+    ) => EffectiveMcpCatalog | undefined;
   }
 >()("t3/mcp/McpToolExposure") {}
 
@@ -386,7 +410,15 @@ export function searchTools(
   const nameStats = buildFieldStats(
     enabledTools.map((tool, index) => tokenizeText(`${tool.name} ${families[index]}`)),
   );
-  const descStats = buildFieldStats(enabledTools.map((tool) => tokenizeText(tool.description)));
+  const descStats = buildFieldStats(
+    enabledTools.map((tool) =>
+      tokenizeText(
+        tool.canonicalDescription !== undefined && tool.canonicalDescription !== tool.description
+          ? `${tool.description} ${tool.canonicalDescription}`
+          : tool.description,
+      ),
+    ),
+  );
   const schemaStats = buildFieldStats(
     enabledTools.map((tool) => tokenizeText(flattenInputSchema(tool.inputSchema).join(" "))),
   );
@@ -514,12 +546,46 @@ const utf8Bytes = (value: unknown): number => {
   }
 };
 
+function inferDriverFromProviderInstanceId(providerInstanceId: string): string {
+  const colonIdx = providerInstanceId.indexOf(":");
+  if (colonIdx > 0) {
+    return providerInstanceId.slice(0, colonIdx);
+  }
+  return providerInstanceId;
+}
+
+function buildCatalogSessionContext(
+  scope: McpInvocationScope,
+  mode?: McpToolExposureMode,
+): A4CatalogSessionContext {
+  const effectiveMode = mode ?? scope.toolExposure;
+  const discovery =
+    effectiveMode === "deferred-proxy"
+      ? "deferred-proxy"
+      : effectiveMode === "deferred"
+        ? "deferred"
+        : "full";
+  const driver =
+    scope.thread !== undefined
+      ? inferDriverFromProviderInstanceId(scope.thread.providerInstanceId)
+      : undefined;
+  return {
+    role: scope.thread?.subagent === true ? "subagent" : "main",
+    ...(driver === undefined ? {} : { driver }),
+    discovery,
+    platform: HostProcess.Platform.defaultValue(),
+    hasMcp: true,
+    hasBrowserTools: scope.capabilities.has("preview"),
+    hasDeviceTools: scope.capabilities.has("device"),
+  };
+}
+
 export const make = (
   tools: () => ReadonlyArray<SearchableTool>,
   announceListChanged: () => Effect.Effect<void>,
 ) => {
   const loaded = new Map<string, Set<string>>();
-  const deliveredGuidance = new Map<string, Set<DeferredToolCatalogFamily>>();
+  const deliveredGuidance = new Map<string, Set<string>>();
   const load = (providerSessionId: string, names: ReadonlyArray<string>) => {
     const listed = loaded.get(providerSessionId) ?? new Set<string>();
     loaded.delete(providerSessionId);
@@ -530,73 +596,161 @@ export const make = (
       loaded.delete(oldest);
     }
   };
+  const resolveSearchPool = (
+    catalog: EffectiveMcpCatalog | undefined,
+  ): ReadonlyArray<SearchableTool> => {
+    if (catalog === undefined) return tools();
+    return catalog.tools
+      .filter((item) => item.visibility !== "hidden")
+      .map((item) => ({
+        name: item.name,
+        description: item.description,
+        canonicalDescription: item.canonicalDescription,
+        inputSchema: item.inputSchema,
+        ...(item.isEnabled === undefined ? {} : { isEnabled: item.isEnabled }),
+      }));
+  };
   const takeGuidance = (
     providerSessionId: string,
     matchedTools: ReadonlyArray<Pick<ListedTool, "name">>,
+    options?: {
+      readonly catalog?: EffectiveMcpCatalog | undefined;
+      readonly maxBytes?: number | undefined;
+    },
   ): string | undefined => {
-    if (matchedTools.length === 0) return undefined;
-    const seen = deliveredGuidance.get(providerSessionId) ?? new Set<DeferredToolCatalogFamily>();
+    const catalog = options?.catalog;
+    if (catalog === undefined || matchedTools.length === 0) return undefined;
+    const seen = deliveredGuidance.get(providerSessionId) ?? new Set<string>();
     deliveredGuidance.delete(providerSessionId);
     deliveredGuidance.set(providerSessionId, seen);
     for (const oldest of deliveredGuidance.keys()) {
       if (deliveredGuidance.size <= MAX_SESSIONS) break;
       deliveredGuidance.delete(oldest);
     }
-    const blocks: Array<string> = [];
-    for (const family of CATALOG_FAMILY_ORDER) {
-      if (seen.has(family)) continue;
-      const manual = DOMAIN_TOOL_GUIDANCE[family];
-      if (manual === undefined) continue;
-      if (matchedTools.some((tool) => classifyDeferredToolFamily(tool.name) === family)) {
-        seen.add(family);
-        blocks.push(manual);
+    const candidates: Array<{ readonly key: string; readonly text: string }> = [];
+    const seenCandidate = new Set<string>();
+    for (const matched of matchedTools) {
+      const compiled = catalog.toolsByName.get(matched.name);
+      if (compiled === undefined) continue;
+      for (const guidance of compiled.guidances) {
+        if (seen.has(guidance.key) || seenCandidate.has(guidance.key)) continue;
+        seenCandidate.add(guidance.key);
+        candidates.push({ key: guidance.key, text: guidance.text });
       }
     }
-    return blocks.length === 0 ? undefined : blocks.join("\n\n");
+    if (candidates.length === 0) return undefined;
+    candidates.sort((a, b) => a.key.localeCompare(b.key));
+    const chosen: Array<{ readonly key: string; readonly text: string }> = [];
+    for (const item of candidates) {
+      const nextText = [...chosen, item].map((entry) => entry.text).join("\n\n");
+      if (
+        options?.maxBytes !== undefined &&
+        Buffer.byteLength(nextText, "utf8") > options.maxBytes
+      ) {
+        continue;
+      }
+      chosen.push(item);
+    }
+    if (chosen.length === 0) return undefined;
+    for (const item of chosen) {
+      seen.add(item.key);
+    }
+    return chosen.map((entry) => entry.text).join("\n\n");
   };
-  return McpToolExposure.of({
-    search: Effect.fn("McpToolExposure.search")(function* (providerSessionId, query, options) {
-      const found = searchTools(tools(), query, { limit: MAX_RESULTS });
-      if (options?.mode === "deferred-proxy") {
-        const results: Array<ListedTool> = [];
-        for (const tool of found) {
-          const withSchema: ListedTool = {
-            name: tool.name,
-            description: tool.description,
-            inputSchema: tool.inputSchema,
-          };
-          if (utf8Bytes({ tools: [...results, withSchema] }) <= MAX_PROXY_SCHEMA_BYTES) {
-            results.push(withSchema);
-            continue;
-          }
-          const compact: ListedTool = { name: tool.name, description: tool.description };
-          if (utf8Bytes({ tools: [...results, compact] }) <= MAX_PROXY_SCHEMA_BYTES) {
-            results.push(compact);
-            continue;
-          }
-          if (results.length === 0) {
-            results.push({
-              name: tool.name,
-              description: `${tool.description.slice(0, 200)} (Truncated: exceeds response budget.)`,
-            });
-          }
-          break;
+  const runSearch = Effect.fn("McpToolExposure.search")(function* (
+    providerSessionId: string,
+    query: string,
+    options?: {
+      readonly mode?: McpToolExposureMode | undefined;
+      readonly catalog?: EffectiveMcpCatalog | undefined;
+    },
+  ): Effect.fn.Return<SearchWithGuidanceResult> {
+    const found = searchTools(resolveSearchPool(options?.catalog), query, { limit: MAX_RESULTS });
+    if (options?.mode === "deferred-proxy") {
+      const results: Array<ListedTool> = [];
+      for (const tool of found) {
+        const withSchema: ListedTool = {
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+        };
+        if (utf8Bytes({ tools: [...results, withSchema] }) <= MAX_PROXY_SCHEMA_BYTES) {
+          results.push(withSchema);
+          continue;
         }
-        return results;
+        const compact: ListedTool = { name: tool.name, description: tool.description };
+        if (utf8Bytes({ tools: [...results, compact] }) <= MAX_PROXY_SCHEMA_BYTES) {
+          results.push(compact);
+          continue;
+        }
+        if (results.length === 0) {
+          results.push({
+            name: tool.name,
+            description: `${tool.description.slice(0, 200)} (Truncated: exceeds response budget.)`,
+          });
+        }
+        break;
       }
-      if (found.length > 0) {
-        load(
-          providerSessionId,
-          found.map((tool) => tool.name),
-        );
-        yield* announceListChanged();
-      }
-      return found.map(({ name, description }) => ({ name, description }));
+      const toolsEnvelopeBytes = utf8Bytes({ tools: results });
+      const remainingForGuidance = Math.max(0, MAX_PROXY_SCHEMA_BYTES - toolsEnvelopeBytes - 32);
+      const guidance =
+        remainingForGuidance > 0
+          ? takeGuidance(providerSessionId, results, {
+              catalog: options?.catalog,
+              maxBytes: remainingForGuidance,
+            })
+          : undefined;
+      return {
+        tools: results,
+        ...(guidance === undefined ? {} : { guidance }),
+      };
+    }
+    if (found.length > 0) {
+      load(
+        providerSessionId,
+        found.map((tool) => tool.name),
+      );
+      yield* announceListChanged();
+    }
+    const listed = found.map(({ name, description }) => ({ name, description }));
+    const guidance = takeGuidance(providerSessionId, listed, { catalog: options?.catalog });
+    return {
+      tools: listed,
+      ...(guidance === undefined ? {} : { guidance }),
+    };
+  });
+  return McpToolExposure.of({
+    search: Effect.fn("McpToolExposure.searchList")(function* (providerSessionId, query, options) {
+      const res = yield* runSearch(providerSessionId, query, options);
+      return res.tools;
     }),
+    searchWithGuidance: runSearch,
     takeGuidance,
-    isListed: (providerSessionId, tool, mode = "deferred") =>
-      mode === "deferred-proxy"
-        ? PROXY_DIRECT_TOOLS.has(tool)
-        : DIRECT_TOOLS.has(tool) || loaded.get(providerSessionId)?.has(tool) === true,
+    isListed: (providerSessionId, tool, mode = "deferred", options) => {
+      const catalog = options?.catalog;
+      if (catalog !== undefined) {
+        const compiled = catalog.toolsByName.get(tool);
+        if (compiled !== undefined) {
+          if (compiled.visibility === "hidden") return false;
+          if (compiled.visibility === "eager") return true;
+          if (compiled.visibility === "deferred") {
+            return mode === "deferred-proxy"
+              ? false
+              : loaded.get(providerSessionId)?.has(tool) === true;
+          }
+        }
+      }
+      if (mode === "deferred-proxy") {
+        return PROXY_DIRECT_TOOLS.has(tool);
+      }
+      return DIRECT_TOOLS.has(tool) || loaded.get(providerSessionId)?.has(tool) === true;
+    },
+    resolveCatalog: (scope, mode) => {
+      if (scope?.thread === undefined) return undefined;
+      return compileA4CatalogForSession({
+        baseTools: tools(),
+        context: buildCatalogSessionContext(scope, mode),
+      });
+    },
   });
 };

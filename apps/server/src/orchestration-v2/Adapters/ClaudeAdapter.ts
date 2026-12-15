@@ -257,6 +257,11 @@ import {
 } from "../../provider/claudeUsageLimits.ts";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import {
+  compileA4CatalogForSession,
+  compileA4HarnessInstructions,
+} from "../../a4Plugins/McpPluginRuntime.ts";
+import type { CompiledInstructionSection } from "../../a4Plugins/McpCatalogCompiler.ts";
+import {
   T3_CODE_BROWSER_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   t3CodeOrchestrationInstructions,
@@ -2904,21 +2909,77 @@ export function makeClaudeQueryOptions(input: {
         }) +
           (input.mcpServers?.[CLAUDE_T3_MCP_SERVER] === undefined
             ? ""
-            : input.subagent === true
-              ? `\n\n${t3CodeSubagentInstructions({
-                  hasBrowserTools: browserInstructions,
-                  hasDeviceTools: deviceInstructions,
-                  claudeToolSearch: true,
-                })}`
-              : t3CodeOrchestrationInstructions({
+            : (() => {
+                if (input.subagent === true) {
+                  const baseSub = t3CodeSubagentInstructions({
+                    hasBrowserTools: browserInstructions,
+                    hasDeviceTools: deviceInstructions,
+                    claudeToolSearch: true,
+                  });
+                  const compiled = compileA4HarnessInstructions({
+                    context: {
+                      role: "subagent",
+                      driver: "claudeAgent",
+                      discovery: "native",
+                      platform: HostProcess.Platform.defaultValue(),
+                      hasMcp: true,
+                      hasBrowserTools: browserInstructions,
+                      hasDeviceTools: deviceInstructions,
+                    },
+                    baseSections: [{ id: "subagent", content: baseSub }],
+                  });
+                  const text =
+                    compiled?.sections.find((s) => s.id === "subagent")?.content ?? baseSub;
+                  return `\n\n${text}`;
+                }
+                const orchestrationText = t3CodeOrchestrationInstructions({
                   widgetRouting: input.homeWidgetsAvailable === true,
-                }) +
-                CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
-                CLAUDE_SEND_TO_USER_INSTRUCTIONS +
-                (browserInstructions ? `\n${CLAUDE_BROWSER_INSTRUCTIONS}\n` : "") +
-                (deviceInstructions
-                  ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
-                  : "")),
+                });
+                const baseSections: Array<CompiledInstructionSection> = [
+                  {
+                    id: "orchestration",
+                    content:
+                      orchestrationText +
+                      CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
+                      CLAUDE_SEND_TO_USER_INSTRUCTIONS,
+                  },
+                  ...(browserInstructions
+                    ? [{ id: "browser" as const, content: CLAUDE_BROWSER_INSTRUCTIONS }]
+                    : []),
+                  ...(deviceInstructions
+                    ? [
+                        {
+                          id: "devices" as const,
+                          content: T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+                        },
+                      ]
+                    : []),
+                ];
+                const compiled = compileA4HarnessInstructions({
+                  context: {
+                    role: "main",
+                    driver: "claudeAgent",
+                    discovery: "native",
+                    platform: HostProcess.Platform.defaultValue(),
+                    hasMcp: true,
+                    hasBrowserTools: browserInstructions,
+                    hasDeviceTools: deviceInstructions,
+                  },
+                  baseSections,
+                });
+                if (compiled === undefined) {
+                  return (
+                    orchestrationText +
+                    CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
+                    CLAUDE_SEND_TO_USER_INSTRUCTIONS +
+                    (browserInstructions ? `\n${CLAUDE_BROWSER_INSTRUCTIONS}\n` : "") +
+                    (deviceInstructions
+                      ? `\n${T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
+                      : "")
+                  );
+                }
+                return `\n\n${compiled.sections.map((sec) => sec.content).join("\n\n")}`;
+              })()),
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
@@ -3052,8 +3113,29 @@ export function claudeMcpQueryOverrides(input: {
     return input.allowedTools === undefined ? {} : { allowedTools: input.allowedTools };
   }
   const tools = session.tools ?? McpProviderSession.EMPTY_MCP_PROVIDER_SESSION_TOOLS;
+  const pluginReadOnlyAllowedTools: Array<string> = [];
+  if (input.readOnlySandbox) {
+    const compiled = compileA4CatalogForSession({
+      context: {
+        role: session.subagent === true ? "subagent" : "main",
+        driver: "claudeAgent",
+        discovery: "native",
+        platform: HostProcess.Platform.defaultValue(),
+        hasMcp: true,
+        hasBrowserTools: false,
+        hasDeviceTools: false,
+      },
+    });
+    if (compiled !== undefined) {
+      for (const [toolName, binding] of compiled.pluginToolsByName) {
+        if (binding.annotations.readOnlyHint) {
+          pluginReadOnlyAllowedTools.push(`mcp__${CLAUDE_T3_MCP_SERVER}__${toolName}`);
+        }
+      }
+    }
+  }
   const mcpAllowedTools = input.readOnlySandbox
-    ? CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS
+    ? [...CLAUDE_READ_ONLY_T3_MCP_ALLOWED_TOOLS, ...pluginReadOnlyAllowedTools]
     : [CLAUDE_T3_MCP_TOOL_WILDCARD];
   // The user's servers are not pre-approved: full access already skips the
   // prompt, so an allow rule would only bypass the modes that ask to approve.

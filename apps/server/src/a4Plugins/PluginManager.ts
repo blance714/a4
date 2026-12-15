@@ -29,26 +29,52 @@ import type {
   A4BeforeSpawnPatch,
   A4CapabilityId,
   A4ForkHeadInput,
+  A4JsonObject,
+  A4McpExecutionEvent,
+  A4McpOperationName,
+  A4McpTextBlock,
+  A4McpTextView,
+  A4McpToolResult,
   A4MutationOutcome,
+  A4NormalizedPluginPermissionsV2,
   A4PermissionRiskLevel,
+  A4PluginContributionsSnapshot,
   A4PluginLogger,
   A4PluginManifestV2,
   A4PluginPanelManifestEntry,
-  A4PluginPermissionsV2,
   A4PluginTrustTier,
   A4RewindByTimestampInput,
   A4RpcInvocationContext,
 } from "./PluginTypes.ts";
-import { createA4PluginWorkerHost, type A4PluginWorkerHost } from "./WorkerHost.ts";
+import {
+  createA4PluginWorkerHost,
+  type A4McpOperationExecutor,
+  type A4PluginWorkerHost,
+} from "./WorkerHost.ts";
 
 const MAX_INSTRUCTIONS_OUTPUT_BYTES = 64 * 1024;
 const OFFICIAL_PLUGIN_IDS: ReadonlySet<string> = new Set([
   "antigravity-native-rewind",
   "antigravity-native-fork",
+  "a4-orchestration",
   "a4-token-diet",
   "a4-context-inspector",
 ]);
-const DEFAULT_BUNDLED_PLUGIN_IDS = ["a4-token-diet", "a4-context-inspector"] as const;
+const DEFAULT_BUNDLED_PLUGIN_IDS = [
+  "a4-orchestration",
+  "a4-token-diet",
+  "a4-context-inspector",
+] as const;
+const CONTRIBUTION_CAPABILITIES: ReadonlySet<string> = new Set([
+  "harness.session.defaults",
+  "harness.instructions",
+  "mcp.catalog.visibility",
+  "mcp.catalog.presentation",
+  "mcp.results.transform",
+  "mcp.results.observe",
+  "mcp.tools.register",
+  "mcp.operations.invoke",
+]);
 
 function detectBundledA4PluginsDir(): string | undefined {
   const resourcesPath = (process as NodeJS.Process & { readonly resourcesPath?: string })
@@ -206,7 +232,7 @@ export interface A4PluginRuntimeSnapshot {
   readonly mode: "managed" | "link" | "legacy";
   readonly directory: string;
   readonly capabilities: Readonly<Record<string, string>>;
-  readonly permissions: Required<A4PluginPermissionsV2>;
+  readonly permissions: A4NormalizedPluginPermissionsV2;
   readonly panels?: ReadonlyArray<A4PluginPanelManifestEntry>;
   readonly configSchema?: Readonly<Record<string, unknown>>;
   readonly config: Readonly<Record<string, unknown>>;
@@ -243,10 +269,21 @@ export interface A4PluginManagerOptions {
   readonly logger?: Partial<A4PluginLogger>;
 }
 
+export interface A4LoadedPluginContributionEntry {
+  readonly pluginId: string;
+  readonly version: string;
+  readonly trustTier: A4PluginTrustTier;
+  readonly manifest: A4PluginManifestV2;
+  readonly contributions: A4PluginContributionsSnapshot;
+  readonly config: Readonly<Record<string, unknown>>;
+}
+
 export interface A4PluginManager {
   readonly loadFromDirectory: (pluginsDir?: string) => Promise<ReadonlyArray<LoadedA4PluginV2>>;
   readonly getLoadedPlugins: () => ReadonlyArray<LoadedA4PluginV2>;
   readonly getPluginSnapshots: () => ReadonlyArray<A4PluginRuntimeSnapshot>;
+  readonly getContributionsGeneration: () => number;
+  readonly getPluginContributions: () => ReadonlyArray<A4LoadedPluginContributionEntry>;
   readonly reloadAll: () => Promise<ReadonlyArray<LoadedA4PluginV2>>;
   readonly setPluginEnabled: (pluginId: string, enabled: boolean) => Promise<void>;
   readonly updatePluginConfig: (
@@ -260,6 +297,26 @@ export interface A4PluginManager {
   readonly runTransformAcpInstructions: (
     input: A4AcpInstructionsInput,
   ) => Promise<A4AcpInstructionsOutput>;
+  readonly runMcpTool: (input: {
+    readonly pluginId: string;
+    readonly name: string;
+    readonly input: A4JsonObject;
+    readonly deadlineMs: number;
+    readonly allowedOperations: ReadonlyArray<A4McpOperationName>;
+    readonly signal?: AbortSignal;
+    readonly onOperation: A4McpOperationExecutor;
+  }) => Promise<A4McpToolResult>;
+  readonly runTransformModelText: (input: {
+    readonly pluginId: string;
+    readonly handlerId: string;
+    readonly view: A4McpTextView;
+    readonly timeoutMs?: number;
+  }) => Promise<ReadonlyArray<A4McpTextBlock>>;
+  readonly runObserveExecution: (input: {
+    readonly pluginId: string;
+    readonly handlerId: string;
+    readonly event: A4McpExecutionEvent;
+  }) => void;
   readonly listActivePanels: () => ReadonlyArray<A4ActivePluginPanelInfo>;
   readonly readPanelBundle: (
     pluginId: string,
@@ -515,6 +572,7 @@ export function createA4PluginManager(options?: A4PluginManagerOptions): A4Plugi
   let loadedPlugins: Array<LoadedA4PluginV2> = [];
   let stateSnapshot: A4StateFile = {};
   let lastLoadedDir: string | undefined;
+  let contributionsGeneration = 0;
 
   const disposeCurrentPlugins = async (): Promise<void> => {
     const current = loadedPlugins.splice(0);
@@ -821,6 +879,7 @@ export function createA4PluginManager(options?: A4PluginManagerOptions): A4Plugi
     }
 
     loadedPlugins = sortLoadedPlugins(candidates, stateSnapshot.pluginOrder);
+    contributionsGeneration += 1;
     if (loadedPlugins.length > 0) {
       logger.info(
         `Loaded ${loadedPlugins.length} A4 plugin(s): ${loadedPlugins
@@ -860,6 +919,18 @@ export function createA4PluginManager(options?: A4PluginManagerOptions): A4Plugi
     loadFromDirectory: loadFromDirectoryImpl,
 
     getLoadedPlugins: () => loadedPlugins,
+
+    getContributionsGeneration: () => contributionsGeneration,
+
+    getPluginContributions: () =>
+      loadedPlugins.map((plugin) => ({
+        pluginId: plugin.manifest.id,
+        version: plugin.manifest.version,
+        trustTier: plugin.trustTier,
+        manifest: plugin.manifest,
+        contributions: plugin.host.getRegistrations().contributions,
+        config: { ...stateSnapshot.configs?.[plugin.manifest.id] },
+      })),
 
     getPluginSnapshots: (): ReadonlyArray<A4PluginRuntimeSnapshot> =>
       loadedPlugins.map((plugin) => {
@@ -957,6 +1028,13 @@ export function createA4PluginManager(options?: A4PluginManagerOptions): A4Plugi
           [pluginId]: validated.config,
         },
       };
+      const loaded = loadedPlugins.find((item) => item.manifest.id === pluginId);
+      const hasContributionCap =
+        loaded !== undefined &&
+        Object.keys(loaded.manifest.capabilities).some((cap) => CONTRIBUTION_CAPABILITIES.has(cap));
+      if (hasContributionCap) {
+        await loadFromDirectoryImpl(lastLoadedDir);
+      }
       return validated.config;
     },
 
@@ -1070,6 +1148,48 @@ export function createA4PluginManager(options?: A4PluginManagerOptions): A4Plugi
         currentSections = output.sections;
       }
       return { sections: currentSections };
+    },
+
+    async runMcpTool(input) {
+      const plugin = loadedPlugins.find((item) => item.manifest.id === input.pluginId);
+      if (!plugin) {
+        return {
+          ok: false,
+          code: "plugin_not_loaded",
+          message: `Plugin "${input.pluginId}" is not loaded or enabled`,
+        };
+      }
+      return await plugin.host.runMcpTool({
+        name: input.name,
+        input: input.input,
+        deadlineMs: input.deadlineMs,
+        allowedOperations: input.allowedOperations,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+        onOperation: input.onOperation,
+      });
+    },
+
+    async runTransformModelText(input) {
+      const plugin = loadedPlugins.find((item) => item.manifest.id === input.pluginId);
+      if (!plugin) {
+        return input.view.blocks;
+      }
+      return await plugin.host.runTransformModelText({
+        handlerId: input.handlerId,
+        view: input.view,
+        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+      });
+    },
+
+    runObserveExecution(input) {
+      const plugin = loadedPlugins.find((item) => item.manifest.id === input.pluginId);
+      if (!plugin) {
+        return;
+      }
+      plugin.host.runObserveExecution({
+        handlerId: input.handlerId,
+        event: input.event,
+      });
     },
 
     listActivePanels() {

@@ -1166,6 +1166,15 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
+export const OrchestrationV2DelegationAlias = Schema.Struct({
+  owner: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+  value: TrimmedNonEmptyString.check(
+    Schema.isMaxLength(32),
+    Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/),
+  ),
+});
+export type OrchestrationV2DelegationAlias = typeof OrchestrationV2DelegationAlias.Type;
+
 export const OrchestrationV2Subagent = Schema.Struct({
   id: NodeId,
   threadId: ThreadId,
@@ -1184,6 +1193,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
   model: Schema.NullOr(Schema.String),
   modelSelection: Schema.optional(ModelSelection),
   executedModel: Schema.optional(Schema.String),
+  delegationAlias: Schema.optional(OrchestrationV2DelegationAlias),
   completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   // The run whose unfinished task was cancelled, committed with its Stop.
@@ -4070,6 +4080,7 @@ export const OrchestrationV2Command = Schema.Union([
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
     workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+    delegationAlias: Schema.optional(OrchestrationV2DelegationAlias),
     // Defaults to settled_only; fire-and-forget wakes require always.
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
     createdAt: Schema.optional(Schema.DateTimeUtc),
