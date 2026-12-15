@@ -664,7 +664,7 @@ describe("A4 Phase 3 Token Diet & BM25 Disclosure Benchmarks", () => {
       const loaded = await manager.loadFromDirectory(staged.pluginsDir);
       assert.equal(loaded.length, 1);
       assert.equal(loaded[0]?.manifest.id, "a4-token-diet");
-      assert.equal(loaded[0]?.riskLevel, "L0");
+      assert.equal(loaded[0]?.riskLevel, "L1");
 
       const sessionId = "bench-12turn-session";
       let baselinePrev: T3AcpInstructionState | undefined;

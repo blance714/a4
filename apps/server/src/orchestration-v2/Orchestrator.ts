@@ -1105,6 +1105,19 @@ function delegatedCompletionWakeDetail(
   return taskIds
     .map((taskId) => {
       const task = tasks.find((candidate) => candidate.id === taskId);
+      const alias = task?.delegationAlias?.value;
+      if (alias !== undefined) {
+        const label = `${alias}${task?.title == null ? "" : ` (${task.title})`}${task === undefined ? " reached a terminal state" : ` [${task.status}]`}`;
+        if (task?.result != null) {
+          const detail = `${label}:\n${task.result}`;
+          const bytes = Buffer.byteLength(detail);
+          if (bytes <= remainingBytes) {
+            remainingBytes -= bytes;
+            return detail;
+          }
+        }
+        return `${label} (${taskId}).`;
+      }
       // A follow-up gets a fresh task id; the child thread links it to the task delegate_task returned.
       const thread = task?.childThreadId == null ? "" : ` in child thread ${task.childThreadId}`;
       const label = `Delegated task ${taskId}${task?.title == null ? "" : ` (${task.title})`}${thread}${task === undefined ? " reached a terminal state" : ` [${task.status}]`}`;
@@ -11040,6 +11053,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
 
+      if (command.delegationAlias !== undefined) {
+        const aliasTarget = command.delegationAlias;
+        const { subagents: existingSubagents } = yield* projectionStore
+          .getThreadRecords(command.parentThreadId, ["subagents"])
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+            ),
+          );
+        const collision = existingSubagents.find(
+          (candidate) =>
+            candidate.delegationAlias?.owner === aliasTarget.owner &&
+            candidate.delegationAlias?.value === aliasTarget.value,
+        );
+        if (collision !== undefined) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Delegation alias "${aliasTarget.value}" is already assigned in thread ${command.parentThreadId}.`,
+          });
+        }
+      }
+
       const now = command.createdAt ?? (yield* DateTime.now);
       const taskNodeId = idAllocator.derive.delegatedTaskNode({
         commandId: command.commandId,
@@ -11092,6 +11129,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         title: command.title ?? null,
         model: command.modelSelection.model,
         modelSelection: command.modelSelection,
+        ...(command.delegationAlias === undefined
+          ? {}
+          : { delegationAlias: command.delegationAlias }),
         ...(command.completionWake === undefined ? {} : { completionWake: command.completionWake }),
         status: "running",
         result: null,

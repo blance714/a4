@@ -5,6 +5,9 @@ const DEFAULT_CONFIG = Object.freeze({
   stripIrrelevantOsFallback: true,
   compactDeviceAndBrowserManuals: true,
   injectCompactToolCatalog: true,
+  compactToolDescriptions: true,
+  deliverJitGuidance: true,
+  compactToolOutputs: true,
 });
 
 const COMPACT_BROWSER_SECTION = `## T3 Code browser
@@ -15,27 +18,39 @@ const COMPACT_DEVICES_SECTION = `## T3 Code devices
 
 For iOS Simulator / Android Emulator UI (local or SSH host), load \`device_*\` via \`tool_search("device")\`; never drive UI via \`xcrun simctl\`, \`idb\`, \`adb\`, ssh, or wrappers (fine for builds, installs, sync, Metro, port forwards, logs, test runners, \`simctl addmedia\`/keychain).`;
 
-const COMPACT_ORCHESTRATION_SECTION = `## T3 Code orchestration
-
-Ordinary coding tasks need no T3 tools.
-- Subagents: use your native tool for same-provider/model foreground work with no extra settings; use \`delegate_task\` (call \`orchestrator_capabilities\` once first; settings in \`target.options\`) for another provider/model, user-asked settings, \`isolation:"worktree"\`, or background work. Follow a running delegate's \`next\` without polling; stop unneeded delegates with \`task_cancel\`.
-- Deferred tools (\`tool_search\` returns detailed usage guidance on first match):
-  - Charts, trends, or asked inline visuals: \`tool_search("visuals")\` (\`html_preview\` -> \`html_render\`; \`.png\` path for images to post elsewhere).
-  - Top-level threads (only when explicitly asked): \`tool_search("thread")\` (\`t3_thread_launch\` / \`create_threads\`); read any given thread id with \`t3_thread_read\` first and cite its \`link\` verbatim.
-  - Secrets, sudo passwords, other machines, MCP config: \`tool_search("auth_env")\` (\`request_secret\`, \`t3_environment_links\`/\`t3_environment_link\`, \`t3_mcp_server_update\`; never ask secrets/pairing codes in chat or edit \`settings.json\`).
-  - Recurring or timed schedules: \`tool_search("automation")\` (\`schedule_task\`).`;
-
-const COMPACT_DEFERRED_PROXY_SECTION =
-  'Deferred T3 tools: core orchestration tools, `tool_search`, and `tool_call` are declared directly. Fetch schemas and domain guidance via `tool_search("select:tool_a,tool_b")` or keyword search, then invoke via `tool_call({ name, arguments })`.';
-
 const COMPACT_POSIX_ACP_FALLBACK =
   'ACP fallback (only if MCP tools are absent and `T3_ACP_MCP_NODE` is set): `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool> \'<json>\'`.';
 
 const COMPACT_WIN32_ACP_FALLBACK =
   "ACP fallback (only if MCP tools are absent and `T3_ACP_MCP_CALL` is set): pipe JSON to stdin in PowerShell (`'{}' | & $env:T3_ACP_MCP_CALL <tool> -`, escaping non-ASCII as `\\uXXXX`).";
 
+const GUIDANCE_BY_DOMAIN = Object.freeze({
+  preview:
+    "Browser (`preview_*`): call `preview_status` first, then `preview_open` only if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if `preview_open` says unsupported, the user asks, or 2 preview calls fail on one step (quote the error). Close any tab you opened before replying unless the user asked for it or uses it.",
+  device:
+    "Devices (`device_*`): 1) `device_list` unless you have `hostId` and `deviceId`; 2) `device_open(hostId, deviceId)` -> run its returned bound `agent-device` command for every app launch/relaunch, deep link, tap, text entry, alert, setting, screenshot, and recording (`open <app>` first; re-call `device_open` if lost); 3) `device_screenshot` to view. Never drive UI via `xcrun simctl`, `idb`, `adb`, ssh, or wrappers.",
+  visuals:
+    "Visuals (`html_preview` / `html_render`): pass an HTML file path or inline HTML to `html_preview` first, then `html_render` with its `contentHeight` (do not announce or restate the rendered page; never start a server). Leave `html`, `body`, and the outer element with no background color, outer border, or side padding; never use `vh` or `height:100%`; use `:root` theme CSS variables (`--foreground`, `--card`, `--border`, `--secondary`, `--chart-1..6`, `--radius`, `--font-sans`, `--font-mono`). For an image to post or send elsewhere, output a `.png` file path instead of `html_render`.",
+  thread:
+    "Threads (`t3_thread_*` / `create_threads`): launch new top-level threads only when the user explicitly asks ('subagent', 'delegate', and 'parallel' never mean one). For a worktree thread set `workspaceStrategy`; read any given thread id with `t3_thread_read` first; settle threads with `t3_thread_organize`; mention threads by their `link` verbatim.",
+  auth_env:
+    "Secrets & environments: call `request_secret` for any login, token, PIN, pairing code, or sudo password only the user can give (never ask in chat; for `sudo -n <cmd>`, use `delivery:'file'` and run `sudo -S -p '' <cmd> < \"$file\"`). Use `t3_environment_links` for other machines and `t3_mcp_server_update` for T3 MCP servers (never `settings.json`).",
+  automation:
+    "Scheduled tasks (`schedule_task`): pass `schedule` as a structured object (`{type:'interval',everyMs}`, `{type:'fixed_time',timeOfDay,weekdays?}`, `{type:'once',runAt}`, or `{type:'webhook'}`). When asked only to schedule, call `schedule_task` without executing its prompt now.",
+});
+
+const TRANSFORM_TARGETS = [
+  "html_render",
+  "t3_thread_read",
+  "t3_thread_list",
+  "list_issues",
+  "read_issue",
+  "t3_project_list",
+  "t3_environment_links",
+  "pull_request_list",
+];
+
 function renderCompactDeferredCatalog(hasDeviceTools) {
-  // Strictly follows the All-or-Count Group Invariant: every family lists either ALL its tools or a count header.
   const lines = [
     'thread: 15 tools - tool_search("thread")',
     "worktree (3): t3_worktree_handoff, t3_worktree_list, t3_worktree_status",
@@ -86,6 +101,18 @@ export function resolveTokenDietConfig(rawConfig) {
       typeof cfg.injectCompactToolCatalog === "boolean"
         ? cfg.injectCompactToolCatalog
         : DEFAULT_CONFIG.injectCompactToolCatalog,
+    compactToolDescriptions:
+      typeof cfg.compactToolDescriptions === "boolean"
+        ? cfg.compactToolDescriptions
+        : DEFAULT_CONFIG.compactToolDescriptions,
+    deliverJitGuidance:
+      typeof cfg.deliverJitGuidance === "boolean"
+        ? cfg.deliverJitGuidance
+        : DEFAULT_CONFIG.deliverJitGuidance,
+    compactToolOutputs:
+      typeof cfg.compactToolOutputs === "boolean"
+        ? cfg.compactToolOutputs
+        : DEFAULT_CONFIG.compactToolOutputs,
   };
 }
 
@@ -113,18 +140,6 @@ export function applyTokenDietToSections(input, config) {
       nextSections.push({ id: section.id, content: COMPACT_DEVICES_SECTION });
       continue;
     }
-    if (
-      section.id === "orchestration" &&
-      config.compactDeviceAndBrowserManuals &&
-      config.injectCompactToolCatalog
-    ) {
-      nextSections.push({ id: section.id, content: COMPACT_ORCHESTRATION_SECTION });
-      continue;
-    }
-    if (section.id === "deferred_proxy" && config.injectCompactToolCatalog) {
-      nextSections.push({ id: section.id, content: COMPACT_DEFERRED_PROXY_SECTION });
-      continue;
-    }
     if (section.id === "acp_fallback" && config.stripIrrelevantOsFallback) {
       if (input.platform === "win32") {
         nextSections.push({
@@ -144,11 +159,16 @@ export function applyTokenDietToSections(input, config) {
     nextSections.push(section);
   }
 
+  const alreadyHasCatalog = nextSections.some(
+    (sec) =>
+      sec.id === "deferred_tool_catalog" ||
+      (typeof sec.content === "string" && sec.content.includes("<t3_deferred_tool_catalog>")),
+  );
   if (
     !isSubagent &&
     config.injectCompactToolCatalog &&
     input.hasT3Mcp &&
-    !nextSections.some((sec) => sec.id === "deferred_tool_catalog") &&
+    !alreadyHasCatalog &&
     (hasDeferredProxy || input.sections.some((sec) => sec.id === "orchestration"))
   ) {
     nextSections.push({
@@ -164,7 +184,7 @@ export function computeInstructionSignatures(input, config) {
   const isSubagent = input.subagent === true || input.sections.some((sec) => sec.id === "subagent");
   const hasDeferredProxy = input.sections.some((sec) => sec.id === "deferred_proxy");
   const basePayload = JSON.stringify({
-    v: 2,
+    v: 4,
     driver: input.driver ?? "antigravity",
     hasT3Mcp: Boolean(input.hasT3Mcp),
     hasDeviceTools: Boolean(input.hasDeviceTools),
@@ -178,7 +198,211 @@ export function computeInstructionSignatures(input, config) {
   return { baseSignature, fullSignature };
 }
 
+export function stripNullFieldsRecursive(value, toolName, depth = 0) {
+  if (depth > 12 || value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripNullFieldsRecursive(item, toolName, depth + 1));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v === null || v === undefined) continue;
+    if (toolName === "html_render" && k === "heights") continue;
+    out[k] = stripNullFieldsRecursive(v, toolName, depth + 1);
+  }
+  return out;
+}
+
+export function compactModelJsonText(text, toolName) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (
+    trimmed.length < 2 ||
+    ((trimmed[0] !== "{" || trimmed[trimmed.length - 1] !== "}") &&
+      (trimmed[0] !== "[" || trimmed[trimmed.length - 1] !== "]"))
+  ) {
+    return text;
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    const cleaned = stripNullFieldsRecursive(parsed, toolName, 0);
+    const serialized = JSON.stringify(cleaned);
+    return serialized.length < text.length ? serialized : text;
+  } catch {
+    return text;
+  }
+}
+
 export default definePlugin({
+  contribute(ctx) {
+    const config = resolveTokenDietConfig(ctx.config);
+
+    // 1. Cross-driver declarative instruction compaction (Codex, Claude, ACP/Antigravity, etc.).
+    const instructionPatches = [];
+    if (config.compactDeviceAndBrowserManuals) {
+      instructionPatches.push(
+        {
+          id: "compact-browser",
+          section: "browser",
+          when: { role: "main", hasMcp: true, hasBrowserTools: true },
+          action: "replace",
+          content: [COMPACT_BROWSER_SECTION],
+        },
+        {
+          id: "compact-devices",
+          section: "devices",
+          when: { role: "main", hasMcp: true, hasDeviceTools: true },
+          action: "replace",
+          content: [COMPACT_DEVICES_SECTION],
+        },
+      );
+    }
+    if (config.stripIrrelevantOsFallback) {
+      instructionPatches.push(
+        {
+          id: "compact-acp-fallback-darwin",
+          section: "acp_fallback",
+          when: { role: "main", platform: "darwin", hasMcp: true },
+          action: "replace",
+          content: [COMPACT_POSIX_ACP_FALLBACK],
+        },
+        {
+          id: "compact-acp-fallback-linux",
+          section: "acp_fallback",
+          when: { role: "main", platform: "linux", hasMcp: true },
+          action: "replace",
+          content: [COMPACT_POSIX_ACP_FALLBACK],
+        },
+        {
+          id: "compact-acp-fallback-win32",
+          section: "acp_fallback",
+          when: { role: "main", platform: "win32", hasMcp: true },
+          action: "replace",
+          content: [COMPACT_WIN32_ACP_FALLBACK],
+        },
+      );
+    }
+    if (config.injectCompactToolCatalog) {
+      instructionPatches.push({
+        id: "append-deferred-catalog",
+        section: "deferred_proxy",
+        when: { role: "main", discovery: "deferred-proxy", hasMcp: true },
+        action: "append",
+        content: [{ slot: "catalog" }],
+      });
+    }
+    if (instructionPatches.length > 0) {
+      ctx.harness.configureInstructions(instructionPatches);
+    }
+
+    // 2. Upstream MCP catalog presentation patches (concise descriptions + JIT domain manuals).
+    const catalogPatches = [];
+    if (config.deliverJitGuidance) {
+      catalogPatches.push(
+        {
+          id: "guidance-preview",
+          match: { prefix: "preview_" },
+          guidance: { id: "preview", text: GUIDANCE_BY_DOMAIN.preview },
+        },
+        {
+          id: "guidance-device",
+          match: { prefix: "device_" },
+          guidance: { id: "device", text: GUIDANCE_BY_DOMAIN.device },
+        },
+        {
+          id: "guidance-visuals",
+          match: { prefix: "html_" },
+          guidance: { id: "visuals", text: GUIDANCE_BY_DOMAIN.visuals },
+        },
+        {
+          id: "guidance-thread",
+          match: { prefix: "t3_thread_" },
+          guidance: { id: "thread", text: GUIDANCE_BY_DOMAIN.thread },
+        },
+        {
+          id: "guidance-create-threads",
+          match: ["create_threads"],
+          guidance: { id: "thread", text: GUIDANCE_BY_DOMAIN.thread },
+        },
+        {
+          id: "guidance-auth-secret",
+          match: ["request_secret"],
+          guidance: { id: "auth_env", text: GUIDANCE_BY_DOMAIN.auth_env },
+        },
+        {
+          id: "guidance-auth-env",
+          match: { prefix: "t3_environment_" },
+          guidance: { id: "auth_env", text: GUIDANCE_BY_DOMAIN.auth_env },
+        },
+        {
+          id: "guidance-auth-mcp",
+          match: { prefix: "t3_mcp_" },
+          guidance: { id: "auth_env", text: GUIDANCE_BY_DOMAIN.auth_env },
+        },
+        {
+          id: "guidance-automation",
+          match: ["schedule_task"],
+          guidance: { id: "automation", text: GUIDANCE_BY_DOMAIN.automation },
+        },
+      );
+    }
+    if (config.compactToolDescriptions) {
+      catalogPatches.push(
+        {
+          id: "slim-html-preview",
+          match: ["html_preview"],
+          description:
+            "Render HTML in a headless browser and return a screenshot plus measured contentHeight for html_render.",
+        },
+        {
+          id: "slim-html-render",
+          match: ["html_render"],
+          description:
+            "Display an inline HTML visual/chart in chat (call html_preview first to verify layout and contentHeight).",
+        },
+        {
+          id: "slim-thread-read",
+          match: ["t3_thread_read"],
+          description:
+            "Read a thread's metadata, runs, and recent messages (supports incremental cursor reads).",
+        },
+        {
+          id: "slim-thread-list",
+          match: ["t3_thread_list"],
+          description: "List threads in the environment or a specific project.",
+        },
+        {
+          id: "slim-list-issues",
+          match: ["list_issues"],
+          description: "List or filter repository issues for the current project.",
+        },
+        {
+          id: "slim-read-issue",
+          match: ["read_issue"],
+          description: "Read a single issue's body, labels, and comments.",
+        },
+        {
+          id: "slim-project-list",
+          match: ["t3_project_list"],
+          description: "List configured projects and their workspace roots.",
+        },
+      );
+    }
+    if (catalogPatches.length > 0) {
+      ctx.mcp.configureCatalog({ patches: catalogPatches });
+    }
+
+    // 3. Single-pass model-facing output text compaction (never alters structuredContent or binary media).
+    if (config.compactToolOutputs) {
+      ctx.mcp.transformModelText({ id: "compact-json-text", match: TRANSFORM_TARGETS }, (view) =>
+        view.blocks.map((block) => ({
+          id: block.id,
+          text: compactModelJsonText(block.text, view.name),
+        })),
+      );
+    }
+  },
+
   setup(ctx) {
     ctx.harness.transformAcpInstructions(async (input) => {
       const config = resolveTokenDietConfig(await ctx.getConfig());
@@ -224,7 +448,6 @@ export default definePlugin({
           ? fnv1a64Hex(runtimeInfoSection.content)
           : null;
 
-      // Runtime-info-only check (e.g. mid-session model switch while instruction state is cached in memory)
       if (instructionSections.length === 0) {
         if (!runtimeInfoSection) {
           return { sections: [] };
@@ -247,63 +470,44 @@ export default definePlugin({
       }
 
       const instructionInput = { ...input, sections: instructionSections };
+      const dietSections = applyTokenDietToSections(instructionInput, config);
       const { baseSignature, fullSignature } = computeInstructionSignatures(
         instructionInput,
         config,
       );
-      const previous = await readDeliveredRecord();
-      const hasPrevious = Boolean(previous && typeof previous === "object");
-      const includeRuntimeInfo =
-        runtimeInfoSection !== undefined &&
-        (!hasPrevious || previous.runtimeInfoSignature !== runtimeInfoSignature);
-      const nextRuntimeInfoSignature =
-        runtimeInfoSignature ?? (hasPrevious ? previous.runtimeInfoSignature : undefined);
 
-      if (hasPrevious) {
-        if (previous.fullSignature === fullSignature) {
-          if (includeRuntimeInfo) {
-            await ctx.storage.set(storageKey, {
-              ...previous,
-              runtimeInfoSignature: nextRuntimeInfoSignature,
-            });
-            return { sections: [runtimeInfoSection] };
+      let outInstructions = dietSections;
+      let outRuntime = runtimeInfoSection;
+
+      if (config.dedupeAcrossRestarts && storageKey.length > 0 && !isAfterCompaction) {
+        const previous = await readDeliveredRecord();
+        if (previous && typeof previous === "object") {
+          if (
+            runtimeInfoSection &&
+            runtimeInfoSignature !== null &&
+            previous.runtimeInfoSignature === runtimeInfoSignature
+          ) {
+            outRuntime = undefined;
           }
-          return { sections: [] };
-        }
-        if (
-          previous.baseSignature === baseSignature &&
-          previous.interactionMode !== input.interactionMode
-        ) {
-          const modeSections = instructionSections.filter((sec) => sec.id === "interaction_mode");
-          if (modeSections.length > 0) {
-            await ctx.storage.set(storageKey, {
-              baseSignature,
-              fullSignature,
-              interactionMode: input.interactionMode,
-              ...(nextRuntimeInfoSignature !== undefined
-                ? { runtimeInfoSignature: nextRuntimeInfoSignature }
-                : {}),
-            });
-            return {
-              sections: includeRuntimeInfo ? [...modeSections, runtimeInfoSection] : modeSections,
-            };
+          if (previous.fullSignature === fullSignature) {
+            outInstructions = [];
+          } else if (previous.baseSignature === baseSignature) {
+            outInstructions = dietSections.filter((sec) => sec.id === "interaction_mode");
           }
         }
-      }
 
-      const transformed = applyTokenDietToSections(instructionInput, config);
-      if (config.dedupeAcrossRestarts && storageKey.length > 0) {
+        const prevRuntime =
+          previous && typeof previous === "object" ? previous.runtimeInfoSignature : undefined;
         await ctx.storage.set(storageKey, {
           baseSignature,
           fullSignature,
-          interactionMode: input.interactionMode,
-          ...(nextRuntimeInfoSignature !== undefined
-            ? { runtimeInfoSignature: nextRuntimeInfoSignature }
-            : {}),
+          runtimeInfoSignature: runtimeInfoSignature ?? prevRuntime ?? null,
+          updatedAt: Date.now(),
         });
       }
+
       return {
-        sections: includeRuntimeInfo ? [...transformed, runtimeInfoSection] : transformed,
+        sections: [...outInstructions, ...(outRuntime ? [outRuntime] : [])],
       };
     });
   },

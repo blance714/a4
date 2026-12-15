@@ -112,9 +112,33 @@ const callScopeStorage = new AsyncLocalStorage();
 
 const pluginId = typeof workerData?.pluginId === "string" ? workerData.pluginId : "unknown";
 const entryPath = typeof workerData?.entryPath === "string" ? workerData.entryPath : "";
+const lane = workerData?.lane === "tool" ? "tool" : "primary";
 const grantedCapabilities = Array.isArray(workerData?.grantedCapabilities)
   ? workerData.grantedCapabilities.filter((item) => typeof item === "string")
   : [];
+
+function deepFreeze(value) {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) {
+    return value;
+  }
+  Object.freeze(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      deepFreeze(item);
+    }
+  } else {
+    for (const key of Object.keys(value)) {
+      deepFreeze(value[key]);
+    }
+  }
+  return value;
+}
+
+const frozenConfig = deepFreeze(
+  workerData?.frozenConfig && typeof workerData.frozenConfig === "object" && !Array.isArray(workerData.frozenConfig)
+    ? structuredClone(workerData.frozenConfig)
+    : {},
+);
 const baseReadRoots = Array.isArray(workerData?.baseReadRoots)
   ? workerData.baseReadRoots.filter((item) => typeof item === "string")
   : [];
@@ -297,6 +321,70 @@ function openScopedSqlite(targetPath, options) {
 
 let nextRpcId = 1;
 const pendingRpcs = new Map();
+let nextMcpOpId = 1;
+const pendingMcpOps = new Map();
+const activeInvocations = new Map();
+
+function callMcpOperation(invocationToken, operation, payload) {
+  const opCallId = nextMcpOpId++;
+  return new Promise((resolve, reject) => {
+    pendingMcpOps.set(opCallId, { resolve, reject });
+    parentPort.postMessage({
+      type: "mcp_op_call",
+      opCallId,
+      invocationToken,
+      operation,
+      payload,
+    });
+  });
+}
+
+function buildScopedOperations(invocationToken, allowedOps, signal) {
+  const allowedSet = new Set(Array.isArray(allowedOps) ? allowedOps : []);
+  const invokeOp = (operation) => (payload) => {
+    if (signal.aborted) {
+      return Promise.reject(Object.assign(new Error("Invocation aborted"), { code: "ERR_ABORTED" }));
+    }
+    return callMcpOperation(
+      invocationToken,
+      operation,
+      payload && typeof payload === "object" ? payload : {},
+    );
+  };
+  const operations = {};
+  const orchestration = {};
+  const orchOps = [
+    ["orchestration.capabilities", "capabilities"],
+    ["orchestration.delegate", "delegate"],
+    ["orchestration.resolve", "resolve"],
+    ["orchestration.send", "send"],
+    ["orchestration.awaitTask", "awaitTask"],
+    ["orchestration.taskStatus", "taskStatus"],
+    ["orchestration.cancel", "cancel"],
+  ];
+  for (const [opName, method] of orchOps) {
+    if (allowedSet.has(opName)) {
+      orchestration[method] = invokeOp(opName);
+    }
+  }
+  if (Object.keys(orchestration).length > 0) {
+    operations.orchestration = Object.freeze(orchestration);
+  }
+  const skills = {};
+  const skillOps = [
+    ["skills.list", "list"],
+    ["skills.read", "read"],
+  ];
+  for (const [opName, method] of skillOps) {
+    if (allowedSet.has(opName)) {
+      skills[method] = invokeOp(opName);
+    }
+  }
+  if (Object.keys(skills).length > 0) {
+    operations.skills = Object.freeze(skills);
+  }
+  return Object.freeze(operations);
+}
 
 function callHostRpc(method, args) {
   const rpcId = nextRpcId++;
@@ -351,6 +439,182 @@ const forkHandlersByDriver = new Map();
 const beforeSpawnHandlersByDriver = new Map();
 const acpInstructionsHandlers = [];
 const rpcHandlersByMethod = new Map();
+
+const contributedSessionDefaults = [];
+const contributedInstructionPatches = [];
+const contributedCatalogRules = [];
+const contributedCatalogPatches = [];
+const contributedTools = new Map();
+const contributedTextTransforms = new Map();
+const contributedObservers = new Map();
+let contributionOpen = false;
+
+function assertContributionOpen(apiName) {
+  if (!contributionOpen) {
+    throw createAccessDeniedError(
+      \`Plugin "\${pluginId}" called \${apiName} outside synchronous contribute(ctx)\`,
+    );
+  }
+}
+
+function cloneJsonSafe(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+const contributionCtx = Object.freeze({
+  config: frozenConfig,
+  harness: Object.freeze({
+    configureSessionDefaults: (rules) => {
+      assertContributionOpen("harness.configureSessionDefaults");
+      if (!hasGrantedCapability("harness.session.defaults")) {
+        postLog(
+          "warn",
+          \`Plugin "\${pluginId}" attempted harness.configureSessionDefaults without granted capability\`,
+        );
+        return;
+      }
+      if (!Array.isArray(rules)) return;
+      for (const rule of rules) {
+        if (rule && typeof rule === "object") {
+          contributedSessionDefaults.push(cloneJsonSafe(rule));
+        }
+      }
+    },
+    configureInstructions: (patches) => {
+      assertContributionOpen("harness.configureInstructions");
+      if (!hasGrantedCapability("harness.instructions")) {
+        postLog(
+          "warn",
+          \`Plugin "\${pluginId}" attempted harness.configureInstructions without granted capability\`,
+        );
+        return;
+      }
+      if (!Array.isArray(patches)) return;
+      for (const patch of patches) {
+        if (patch && typeof patch === "object") {
+          contributedInstructionPatches.push(cloneJsonSafe(patch));
+        }
+      }
+    },
+  }),
+  mcp: Object.freeze({
+    configureCatalog: (input) => {
+      assertContributionOpen("mcp.configureCatalog");
+      if (!input || typeof input !== "object") return;
+      if (Array.isArray(input.rules)) {
+        if (!hasGrantedCapability("mcp.catalog.visibility")) {
+          postLog(
+            "warn",
+            \`Plugin "\${pluginId}" attempted mcp.configureCatalog(rules) without mcp.catalog.visibility\`,
+          );
+        } else {
+          for (const rule of input.rules) {
+            if (rule && typeof rule === "object") {
+              contributedCatalogRules.push(cloneJsonSafe(rule));
+            }
+          }
+        }
+      }
+      if (Array.isArray(input.patches)) {
+        if (!hasGrantedCapability("mcp.catalog.presentation")) {
+          postLog(
+            "warn",
+            \`Plugin "\${pluginId}" attempted mcp.configureCatalog(patches) without mcp.catalog.presentation\`,
+          );
+        } else {
+          for (const patch of input.patches) {
+            if (patch && typeof patch === "object") {
+              contributedCatalogPatches.push(cloneJsonSafe(patch));
+            }
+          }
+        }
+      }
+    },
+    registerTool: (def) => {
+      assertContributionOpen("mcp.registerTool");
+      if (!hasGrantedCapability("mcp.tools.register")) {
+        postLog(
+          "warn",
+          \`Plugin "\${pluginId}" attempted mcp.registerTool without mcp.tools.register\`,
+        );
+        return;
+      }
+      if (!def || typeof def !== "object" || typeof def.name !== "string" || typeof def.execute !== "function") {
+        throw new Error(\`Plugin "\${pluginId}" registerTool requires name and execute function\`);
+      }
+      const ops = Array.isArray(def.operations)
+        ? def.operations.filter((op) => typeof op === "string")
+        : [];
+      if (ops.length > 0 && !hasGrantedCapability("mcp.operations.invoke")) {
+        postLog(
+          "warn",
+          \`Plugin "\${pluginId}" registered tool "\${def.name}" with operations without mcp.operations.invoke\`,
+        );
+        return;
+      }
+      const descriptor = cloneJsonSafe({
+        name: def.name.trim(),
+        description: typeof def.description === "string" ? def.description : "",
+        inputSchema: def.inputSchema,
+        outputSchema: def.outputSchema,
+        operations: ops,
+        deadlineMs: typeof def.deadlineMs === "number" ? def.deadlineMs : 30000,
+        ...(typeof def.requestIdParameter === "string"
+          ? { requestIdParameter: def.requestIdParameter }
+          : {}),
+      });
+      contributedTools.set(descriptor.name, { descriptor, execute: def.execute });
+    },
+    transformModelText: (filter, handler) => {
+      assertContributionOpen("mcp.transformModelText");
+      if (!hasGrantedCapability("mcp.results.transform")) {
+        postLog(
+          "warn",
+          \`Plugin "\${pluginId}" attempted mcp.transformModelText without mcp.results.transform\`,
+        );
+        return;
+      }
+      if (
+        !filter ||
+        typeof filter !== "object" ||
+        typeof filter.id !== "string" ||
+        !Array.isArray(filter.match) ||
+        typeof handler !== "function"
+      ) {
+        return;
+      }
+      const descriptor = cloneJsonSafe({
+        id: filter.id.trim(),
+        match: filter.match.filter((item) => typeof item === "string"),
+      });
+      contributedTextTransforms.set(descriptor.id, { descriptor, handler });
+    },
+    observeExecution: (filter, handler) => {
+      assertContributionOpen("mcp.observeExecution");
+      if (!hasGrantedCapability("mcp.results.observe")) {
+        postLog(
+          "warn",
+          \`Plugin "\${pluginId}" attempted mcp.observeExecution without mcp.results.observe\`,
+        );
+        return;
+      }
+      if (
+        !filter ||
+        typeof filter !== "object" ||
+        typeof filter.id !== "string" ||
+        !Array.isArray(filter.match) ||
+        typeof handler !== "function"
+      ) {
+        return;
+      }
+      const descriptor = cloneJsonSafe({
+        id: filter.id.trim(),
+        match: filter.match.filter((item) => typeof item === "string"),
+      });
+      contributedObservers.set(descriptor.id, { descriptor, handler });
+    },
+  }),
+});
 
 function registerDriverHandler(map, capability, driver, handler) {
   if (typeof driver !== "string" || driver.trim().length === 0 || typeof handler !== "function") {
@@ -586,6 +850,74 @@ async function dispatchHookInvocation(msg) {
     return await handler(params, rpcContext);
   }
 
+  if (hook === "mcp.tools.execute") {
+    const toolName = payload && typeof payload.name === "string" ? payload.name : "";
+    const entry = contributedTools.get(toolName);
+    if (!entry) {
+      return { ok: false, code: "tool_not_found", message: \`Tool "\${toolName}" is not registered\` };
+    }
+    const invocationToken =
+      payload && typeof payload.invocationToken === "string" ? payload.invocationToken : "";
+    const deadlineMs =
+      payload && typeof payload.deadlineMs === "number" && Number.isFinite(payload.deadlineMs)
+        ? Math.max(1000, Math.min(300000, Math.trunc(payload.deadlineMs)))
+        : 30000;
+    const deadlineAt = Date.now() + deadlineMs;
+    const controller = new AbortController();
+    if (invocationToken) {
+      activeInvocations.set(invocationToken, controller);
+    }
+    try {
+      const allowedOps = Array.isArray(payload?.allowedOperations)
+        ? payload.allowedOperations
+        : entry.descriptor.operations;
+      const operations = buildScopedOperations(invocationToken, allowedOps, controller.signal);
+      const inputObj =
+        payload && payload.input && typeof payload.input === "object" && !Array.isArray(payload.input)
+          ? payload.input
+          : {};
+      return await entry.execute(inputObj, {
+        signal: controller.signal,
+        remainingMs: () => Math.max(0, deadlineAt - Date.now()),
+        operations,
+      });
+    } finally {
+      if (invocationToken) {
+        activeInvocations.delete(invocationToken);
+      }
+    }
+  }
+
+  if (hook === "mcp.results.transform") {
+    const handlerId = payload && typeof payload.handlerId === "string" ? payload.handlerId : "";
+    const entry = contributedTextTransforms.get(handlerId);
+    if (!entry) {
+      return Array.isArray(payload?.view?.blocks) ? payload.view.blocks : [];
+    }
+    const invocationToken =
+      payload && typeof payload.invocationToken === "string" ? payload.invocationToken : "";
+    const controller = new AbortController();
+    if (invocationToken) {
+      activeInvocations.set(invocationToken, controller);
+    }
+    try {
+      return await entry.handler(payload.view, controller.signal);
+    } finally {
+      if (invocationToken) {
+        activeInvocations.delete(invocationToken);
+      }
+    }
+  }
+
+  if (hook === "mcp.results.observe") {
+    const handlerId = payload && typeof payload.handlerId === "string" ? payload.handlerId : "";
+    const entry = contributedObservers.get(handlerId);
+    if (entry) {
+      entry.handler(payload.event);
+    }
+    return undefined;
+  }
+
   throw new Error(\`Unsupported A4 hook: \${String(hook)}\`);
 }
 
@@ -604,6 +936,31 @@ parentPort.on("message", (msg) => {
         err.code = msg.errorCode;
       }
       pending.reject(err);
+    }
+    return;
+  }
+
+  if (msg.type === "mcp_op_result") {
+    const pending = pendingMcpOps.get(msg.opCallId);
+    if (!pending) return;
+    pendingMcpOps.delete(msg.opCallId);
+    if (msg.ok) {
+      pending.resolve(msg.value);
+    } else {
+      const err = new Error(msg.errorMessage || "MCP host operation failed");
+      if (typeof msg.errorCode === "string") {
+        err.code = msg.errorCode;
+      }
+      pending.reject(err);
+    }
+    return;
+  }
+
+  if (msg.type === "cancel_invocation") {
+    const controller =
+      typeof msg.invocationToken === "string" ? activeInvocations.get(msg.invocationToken) : undefined;
+    if (controller && !controller.signal.aborted) {
+      controller.abort(new Error("Invocation cancelled"));
     }
     return;
   }
@@ -669,16 +1026,33 @@ parentPort.on("message", (msg) => {
 (async () => {
   const imported = await import(url.pathToFileURL(entryPath).href);
   const def = imported && typeof imported === "object" ? imported.default : undefined;
-  if (!def || typeof def !== "object" || typeof def.setup !== "function") {
+  const hasSetup = Boolean(def && typeof def === "object" && typeof def.setup === "function");
+  const hasContribute = Boolean(
+    def && typeof def === "object" && typeof def.contribute === "function",
+  );
+  if (!def || typeof def !== "object" || (!hasSetup && !hasContribute)) {
     throw new Error(
-      \`Plugin "\${pluginId}" default export must be definePlugin({ setup(ctx) { ... } })\`,
+      \`Plugin "\${pluginId}" default export must be definePlugin({ setup(ctx) { ... } }) or definePlugin({ contribute(ctx) { ... } })\`,
     );
   }
   loadedDefinition = def;
-  await callScopeStorage.run(
-    { callId: 0, readRoots: [], writeRoots: [], rootAliases: [] },
-    () => def.setup(ctx),
-  );
+  if (hasContribute) {
+    contributionOpen = true;
+    try {
+      const ret = def.contribute(contributionCtx);
+      if (ret && typeof ret.then === "function") {
+        throw new Error(\`Plugin "\${pluginId}" contribute(ctx) must be synchronous\`);
+      }
+    } finally {
+      contributionOpen = false;
+    }
+  }
+  if (lane === "primary" && hasSetup) {
+    await callScopeStorage.run(
+      { callId: 0, readRoots: [], writeRoots: [], rootAliases: [] },
+      () => def.setup(ctx),
+    );
+  }
   parentPort.postMessage({
     type: "ready",
     registrations: {
@@ -687,6 +1061,15 @@ parentPort.on("message", (msg) => {
       beforeSpawnDrivers: Array.from(beforeSpawnHandlersByDriver.keys()),
       hasAcpInstructionsHandler: acpInstructionsHandlers.length > 0,
       rpcMethods: Array.from(rpcHandlersByMethod.keys()),
+      contributions: {
+        sessionDefaults: contributedSessionDefaults,
+        instructionPatches: contributedInstructionPatches,
+        catalogRules: contributedCatalogRules,
+        catalogPatches: contributedCatalogPatches,
+        tools: Array.from(contributedTools.values()).map((entry) => entry.descriptor),
+        textTransforms: Array.from(contributedTextTransforms.values()).map((entry) => entry.descriptor),
+        observers: Array.from(contributedObservers.values()).map((entry) => entry.descriptor),
+      },
     },
   });
 })().catch((error) => {

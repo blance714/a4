@@ -9,7 +9,15 @@ import type {
   A4CapabilityId,
   A4FsAccessMode,
   A4FsScopeGrant,
+  A4HarnessPermissions,
+  A4HarnessSection,
   A4LegacyHookName,
+  A4McpMatch,
+  A4McpOperationName,
+  A4McpPermissions,
+  A4McpRole,
+  A4McpToolPermissionEntry,
+  A4NormalizedPluginPermissionsV2,
   A4PermissionRiskLevel,
   A4PluginManifestV2,
   A4PluginPanelManifestEntry,
@@ -22,11 +30,47 @@ export const SUPPORTED_A4_CAPABILITIES: Readonly<Record<A4CapabilityId, string>>
   "provider.beforeSpawn": "1.0.0",
   "harness.acp.instructions": "1.0.0",
   "harness.mcp.exposure": "1.0.0",
+  "harness.session.defaults": "1.0.0",
+  "harness.instructions": "1.0.0",
   "mcp.tools.deferred": "1.0.0",
+  "mcp.catalog.visibility": "1.0.0",
+  "mcp.catalog.presentation": "1.0.0",
+  "mcp.results.transform": "1.0.0",
+  "mcp.results.observe": "1.0.0",
+  "mcp.tools.register": "1.0.0",
+  "mcp.operations.invoke": "1.0.0",
   "events.orchestration": "1.0.0",
   "ui.panel": "1.0.0",
   "orchestration.thread.read": "1.0.0",
 };
+
+const VALID_MCP_ROLES: ReadonlySet<string> = new Set(["main", "subagent"]);
+const VALID_HARNESS_SECTIONS: ReadonlySet<string> = new Set([
+  "orchestration",
+  "subagent",
+  "browser",
+  "devices",
+  "deferred_proxy",
+  "acp_fallback",
+]);
+const VALID_MCP_OPERATIONS: ReadonlySet<string> = new Set([
+  "orchestration.capabilities",
+  "orchestration.delegate",
+  "orchestration.resolve",
+  "orchestration.send",
+  "orchestration.awaitTask",
+  "orchestration.taskStatus",
+  "orchestration.cancel",
+  "skills.list",
+  "skills.read",
+]);
+const DESTRUCTIVE_MCP_OPERATIONS: ReadonlySet<string> = new Set([
+  "orchestration.delegate",
+  "orchestration.send",
+  "orchestration.cancel",
+]);
+const MAX_PLUGIN_TOOL_DEADLINE_MS = 300_000;
+const MCP_TOOL_NAME_PATTERN = /^[a-z][a-z0-9_.:-]{0,63}$/i;
 
 export const FORBIDDEN_CUSTOM_PATHS: ReadonlyArray<string> = [
   "/",
@@ -293,7 +337,7 @@ function parseV2Permissions(
   raw: unknown,
   homeDir: string,
 ):
-  | { readonly ok: true; readonly permissions: Required<A4PluginPermissionsV2> }
+  | { readonly ok: true; readonly permissions: A4NormalizedPluginPermissionsV2 }
   | { readonly ok: false; readonly reason: string } {
   if (raw === undefined) {
     return {
@@ -410,6 +454,20 @@ function parseV2Permissions(
     }
   }
 
+  let harness: A4HarnessPermissions | undefined;
+  if (raw.harness !== undefined) {
+    const parsedHarness = parseHarnessPermissions(raw.harness);
+    if (!parsedHarness.ok) return parsedHarness;
+    harness = parsedHarness.value;
+  }
+
+  let mcp: A4McpPermissions | undefined;
+  if (raw.mcp !== undefined) {
+    const parsedMcp = parseMcpPermissions(raw.mcp);
+    if (!parsedMcp.ok) return parsedMcp;
+    mcp = parsedMcp.value;
+  }
+
   return {
     ok: true,
     permissions: {
@@ -417,6 +475,284 @@ function parseV2Permissions(
       network,
       subprocess,
       secrets,
+      ...(harness === undefined ? {} : { harness }),
+      ...(mcp === undefined ? {} : { mcp }),
+    },
+  };
+}
+
+function parseRolesArray(
+  raw: unknown,
+  label: string,
+):
+  | { readonly ok: true; readonly roles: ReadonlyArray<A4McpRole> }
+  | { readonly ok: false; readonly reason: string } {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return { ok: false, reason: `${label} must be a non-empty array of roles` };
+  }
+  const seen = new Set<A4McpRole>();
+  for (const item of raw) {
+    if (typeof item !== "string" || !VALID_MCP_ROLES.has(item)) {
+      return { ok: false, reason: `Invalid role "${String(item)}" in ${label}` };
+    }
+    seen.add(item as A4McpRole);
+  }
+  return { ok: true, roles: [...seen] };
+}
+
+function parseMcpMatchEntry(
+  raw: unknown,
+  label: string,
+):
+  | { readonly ok: true; readonly match: A4McpMatch }
+  | { readonly ok: false; readonly reason: string } {
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) {
+      return { ok: false, reason: `${label} array match must be non-empty` };
+    }
+    const names: Array<string> = [];
+    for (const item of raw) {
+      if (!isNonEmptyString(item) || !MCP_TOOL_NAME_PATTERN.test(item.trim())) {
+        return { ok: false, reason: `Invalid tool name "${String(item)}" in ${label}` };
+      }
+      names.push(item.trim());
+    }
+    return { ok: true, match: [...new Set(names)] };
+  }
+  if (isPlainRecord(raw)) {
+    const keys = Object.keys(raw);
+    if (keys.length !== 1 || keys[0] !== "prefix" || !isNonEmptyString(raw.prefix)) {
+      return { ok: false, reason: `${label} object match must contain only a non-empty prefix` };
+    }
+    return { ok: true, match: { prefix: raw.prefix.trim() } };
+  }
+  return { ok: false, reason: `${label} entries must be a non-empty string array or { prefix }` };
+}
+
+function parseHarnessPermissions(
+  raw: unknown,
+):
+  | { readonly ok: true; readonly value: A4HarnessPermissions }
+  | { readonly ok: false; readonly reason: string } {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, reason: "permissions.harness must be an object" };
+  }
+  for (const key of Object.keys(raw)) {
+    if (key !== "roles" && key !== "sections" && key !== "deferSkills") {
+      return { ok: false, reason: `Unknown key "${key}" in permissions.harness` };
+    }
+  }
+  const rolesResult = parseRolesArray(raw.roles, "permissions.harness.roles");
+  if (!rolesResult.ok) return rolesResult;
+
+  let sections: Array<A4HarnessSection> | undefined;
+  if (raw.sections !== undefined) {
+    if (!Array.isArray(raw.sections)) {
+      return { ok: false, reason: "permissions.harness.sections must be an array" };
+    }
+    sections = [];
+    for (const sec of raw.sections) {
+      if (typeof sec !== "string" || !VALID_HARNESS_SECTIONS.has(sec)) {
+        return { ok: false, reason: `Invalid harness section "${String(sec)}"` };
+      }
+      if (!sections.includes(sec as A4HarnessSection)) {
+        sections.push(sec as A4HarnessSection);
+      }
+    }
+  }
+
+  let deferSkills: boolean | undefined;
+  if (raw.deferSkills !== undefined) {
+    if (typeof raw.deferSkills !== "boolean") {
+      return { ok: false, reason: "permissions.harness.deferSkills must be a boolean" };
+    }
+    deferSkills = raw.deferSkills;
+  }
+
+  return {
+    ok: true,
+    value: {
+      roles: rolesResult.roles,
+      ...(sections === undefined ? {} : { sections }),
+      ...(deferSkills === undefined ? {} : { deferSkills }),
+    },
+  };
+}
+
+function parseMcpPermissions(
+  raw: unknown,
+):
+  | { readonly ok: true; readonly value: A4McpPermissions }
+  | { readonly ok: false; readonly reason: string } {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, reason: "permissions.mcp must be an object" };
+  }
+  const allowedKeys = new Set([
+    "roles",
+    "visibility",
+    "presentation",
+    "transform",
+    "observe",
+    "tools",
+    "remoteDelegation",
+  ]);
+  for (const key of Object.keys(raw)) {
+    if (!allowedKeys.has(key)) {
+      return { ok: false, reason: `Unknown key "${key}" in permissions.mcp` };
+    }
+  }
+  const rolesResult = parseRolesArray(raw.roles, "permissions.mcp.roles");
+  if (!rolesResult.ok) return rolesResult;
+  const roleSet = new Set(rolesResult.roles);
+
+  const parseMatchList = (
+    input: unknown,
+    label: string,
+  ):
+    | { readonly ok: true; readonly list: ReadonlyArray<A4McpMatch> }
+    | { readonly ok: false; readonly reason: string } => {
+    if (!Array.isArray(input)) {
+      return { ok: false, reason: `${label} must be an array` };
+    }
+    const list: Array<A4McpMatch> = [];
+    for (const entry of input) {
+      const parsed = parseMcpMatchEntry(entry, label);
+      if (!parsed.ok) return parsed;
+      list.push(parsed.match);
+    }
+    return { ok: true, list };
+  };
+
+  let visibility: ReadonlyArray<A4McpMatch> | undefined;
+  if (raw.visibility !== undefined) {
+    const parsed = parseMatchList(raw.visibility, "permissions.mcp.visibility");
+    if (!parsed.ok) return parsed;
+    visibility = parsed.list;
+  }
+
+  let presentation: ReadonlyArray<A4McpMatch> | undefined;
+  if (raw.presentation !== undefined) {
+    const parsed = parseMatchList(raw.presentation, "permissions.mcp.presentation");
+    if (!parsed.ok) return parsed;
+    presentation = parsed.list;
+  }
+
+  const parseExactList = (
+    input: unknown,
+    label: string,
+  ):
+    | { readonly ok: true; readonly names: ReadonlyArray<string> }
+    | { readonly ok: false; readonly reason: string } => {
+    if (!Array.isArray(input)) {
+      return { ok: false, reason: `${label} must be an array of tool names` };
+    }
+    const names = new Set<string>();
+    for (const item of input) {
+      if (!isNonEmptyString(item) || !MCP_TOOL_NAME_PATTERN.test(item.trim())) {
+        return { ok: false, reason: `Invalid tool name "${String(item)}" in ${label}` };
+      }
+      names.add(item.trim());
+    }
+    return { ok: true, names: [...names] };
+  };
+
+  let transform: ReadonlyArray<string> | undefined;
+  if (raw.transform !== undefined) {
+    const parsed = parseExactList(raw.transform, "permissions.mcp.transform");
+    if (!parsed.ok) return parsed;
+    transform = parsed.names;
+  }
+
+  let observe: ReadonlyArray<string> | undefined;
+  if (raw.observe !== undefined) {
+    const parsed = parseExactList(raw.observe, "permissions.mcp.observe");
+    if (!parsed.ok) return parsed;
+    observe = parsed.names;
+  }
+
+  let tools: Record<string, A4McpToolPermissionEntry> | undefined;
+  if (raw.tools !== undefined) {
+    if (!isPlainRecord(raw.tools)) {
+      return { ok: false, reason: "permissions.mcp.tools must be an object" };
+    }
+    tools = {};
+    for (const [toolName, entry] of Object.entries(raw.tools)) {
+      if (!MCP_TOOL_NAME_PATTERN.test(toolName)) {
+        return { ok: false, reason: `Invalid tool key "${toolName}" in permissions.mcp.tools` };
+      }
+      if (!isPlainRecord(entry)) {
+        return { ok: false, reason: `permissions.mcp.tools.${toolName} must be an object` };
+      }
+      for (const k of Object.keys(entry)) {
+        if (k !== "roles" && k !== "operations" && k !== "maxDeadlineMs") {
+          return { ok: false, reason: `Unknown key "${k}" in permissions.mcp.tools.${toolName}` };
+        }
+      }
+      const toolRoles = parseRolesArray(entry.roles, `permissions.mcp.tools.${toolName}.roles`);
+      if (!toolRoles.ok) return toolRoles;
+      for (const r of toolRoles.roles) {
+        if (!roleSet.has(r)) {
+          return {
+            ok: false,
+            reason: `permissions.mcp.tools.${toolName}.roles must be a subset of permissions.mcp.roles`,
+          };
+        }
+      }
+      if (!Array.isArray(entry.operations)) {
+        return {
+          ok: false,
+          reason: `permissions.mcp.tools.${toolName}.operations must be an array`,
+        };
+      }
+      const ops: Array<A4McpOperationName> = [];
+      for (const op of entry.operations) {
+        if (typeof op !== "string" || !VALID_MCP_OPERATIONS.has(op)) {
+          return {
+            ok: false,
+            reason: `Invalid operation "${String(op)}" in permissions.mcp.tools.${toolName}.operations`,
+          };
+        }
+        if (!ops.includes(op as A4McpOperationName)) {
+          ops.push(op as A4McpOperationName);
+        }
+      }
+      if (
+        typeof entry.maxDeadlineMs !== "number" ||
+        !Number.isInteger(entry.maxDeadlineMs) ||
+        entry.maxDeadlineMs < 1_000 ||
+        entry.maxDeadlineMs > MAX_PLUGIN_TOOL_DEADLINE_MS
+      ) {
+        return {
+          ok: false,
+          reason: `permissions.mcp.tools.${toolName}.maxDeadlineMs must be an integer between 1000 and ${MAX_PLUGIN_TOOL_DEADLINE_MS}`,
+        };
+      }
+      tools[toolName] = {
+        roles: toolRoles.roles,
+        operations: ops,
+        maxDeadlineMs: entry.maxDeadlineMs,
+      };
+    }
+  }
+
+  let remoteDelegation: boolean | undefined;
+  if (raw.remoteDelegation !== undefined) {
+    if (typeof raw.remoteDelegation !== "boolean") {
+      return { ok: false, reason: "permissions.mcp.remoteDelegation must be a boolean" };
+    }
+    remoteDelegation = raw.remoteDelegation;
+  }
+
+  return {
+    ok: true,
+    value: {
+      roles: rolesResult.roles,
+      ...(visibility === undefined ? {} : { visibility }),
+      ...(presentation === undefined ? {} : { presentation }),
+      ...(transform === undefined ? {} : { transform }),
+      ...(observe === undefined ? {} : { observe }),
+      ...(tools === undefined ? {} : { tools }),
+      ...(remoteDelegation === undefined ? {} : { remoteDelegation }),
     },
   };
 }
@@ -704,6 +1040,8 @@ export function classifyPermissionRisk(permissions: A4PluginPermissionsV2): A4Pe
   const network = permissions.network ?? [];
   const subprocess = permissions.subprocess ?? [];
   const secrets = permissions.secrets ?? [];
+  const mcp = permissions.mcp;
+  const harness = permissions.harness;
 
   if (
     subprocess.length > 0 ||
@@ -714,10 +1052,29 @@ export function classifyPermissionRisk(permissions: A4PluginPermissionsV2): A4Pe
   ) {
     return "L3";
   }
-  if (network.length > 0 || fsGrants.some((grant) => grant.scope === "activeWorkspace")) {
+  const hasDestructiveMcpOp =
+    mcp?.remoteDelegation === true ||
+    Object.values(mcp?.tools ?? {}).some((entry) =>
+      entry.operations.some((op) => DESTRUCTIVE_MCP_OPERATIONS.has(op)),
+    );
+  if (
+    network.length > 0 ||
+    fsGrants.some((grant) => grant.scope === "activeWorkspace") ||
+    hasDestructiveMcpOp
+  ) {
     return "L2";
   }
-  if (fsGrants.some((grant) => grant.scope.startsWith("providerSessions:"))) {
+  const hasSensitiveMcpOrHarness =
+    (mcp?.transform?.length ?? 0) > 0 ||
+    (mcp?.observe?.length ?? 0) > 0 ||
+    (mcp?.presentation?.length ?? 0) > 0 ||
+    Object.keys(mcp?.tools ?? {}).length > 0 ||
+    (harness?.sections?.length ?? 0) > 0 ||
+    harness?.deferSkills === true;
+  if (
+    fsGrants.some((grant) => grant.scope.startsWith("providerSessions:")) ||
+    hasSensitiveMcpOrHarness
+  ) {
     return "L1";
   }
   return "L0";
@@ -807,6 +1164,84 @@ export function hasPermissionEscalation(
     }
   }
 
+  if (hasHarnessPermissionEscalation(approved.harness, candidate.harness)) {
+    return true;
+  }
+  if (hasMcpPermissionEscalation(approved.mcp, candidate.mcp)) {
+    return true;
+  }
+
+  return false;
+}
+
+function isPrefixMatch(match: A4McpMatch): match is { readonly prefix: string } {
+  return !Array.isArray(match);
+}
+
+function isMatchCovered(candidate: A4McpMatch, approved: ReadonlyArray<A4McpMatch>): boolean {
+  if (!isPrefixMatch(candidate)) {
+    const approvedExact = new Set<string>();
+    const approvedPrefixes: Array<string> = [];
+    for (const item of approved) {
+      if (isPrefixMatch(item)) {
+        approvedPrefixes.push(item.prefix);
+      } else {
+        for (const name of item) approvedExact.add(name);
+      }
+    }
+    return candidate.every(
+      (name) => approvedExact.has(name) || approvedPrefixes.some((p) => name.startsWith(p)),
+    );
+  }
+  const candidatePrefix = candidate.prefix;
+  return approved.some((item) => isPrefixMatch(item) && candidatePrefix.startsWith(item.prefix));
+}
+
+function hasHarnessPermissionEscalation(
+  approved: A4HarnessPermissions | undefined,
+  candidate: A4HarnessPermissions | undefined,
+): boolean {
+  if (candidate === undefined) return false;
+  if (approved === undefined) return true;
+  const approvedRoles = new Set(approved.roles);
+  if (candidate.roles.some((r) => !approvedRoles.has(r))) return true;
+  const approvedSections = new Set(approved.sections ?? []);
+  if ((candidate.sections ?? []).some((s) => !approvedSections.has(s))) return true;
+  if (candidate.deferSkills === true && approved.deferSkills !== true) return true;
+  return false;
+}
+
+function hasMcpPermissionEscalation(
+  approved: A4McpPermissions | undefined,
+  candidate: A4McpPermissions | undefined,
+): boolean {
+  if (candidate === undefined) return false;
+  if (approved === undefined) return true;
+  const approvedRoles = new Set(approved.roles);
+  if (candidate.roles.some((r) => !approvedRoles.has(r))) return true;
+  if (candidate.remoteDelegation === true && approved.remoteDelegation !== true) return true;
+
+  for (const m of candidate.visibility ?? []) {
+    if (!isMatchCovered(m, approved.visibility ?? [])) return true;
+  }
+  for (const m of candidate.presentation ?? []) {
+    if (!isMatchCovered(m, approved.presentation ?? [])) return true;
+  }
+  const approvedTransform = new Set(approved.transform ?? []);
+  if ((candidate.transform ?? []).some((t) => !approvedTransform.has(t))) return true;
+  const approvedObserve = new Set(approved.observe ?? []);
+  if ((candidate.observe ?? []).some((t) => !approvedObserve.has(t))) return true;
+
+  const approvedTools = approved.tools ?? {};
+  for (const [toolName, candEntry] of Object.entries(candidate.tools ?? {})) {
+    const prevEntry = approvedTools[toolName];
+    if (prevEntry === undefined) return true;
+    const prevToolRoles = new Set(prevEntry.roles);
+    if (candEntry.roles.some((r) => !prevToolRoles.has(r))) return true;
+    const prevOps = new Set(prevEntry.operations);
+    if (candEntry.operations.some((op) => !prevOps.has(op))) return true;
+    if (candEntry.maxDeadlineMs > prevEntry.maxDeadlineMs) return true;
+  }
   return false;
 }
 

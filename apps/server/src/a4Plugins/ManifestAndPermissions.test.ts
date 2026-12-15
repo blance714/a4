@@ -40,12 +40,20 @@ afterEach(async () => {
 });
 
 describe("A4 Manifest v2 & Adapter Bridge", () => {
-  it("exposes all 9 supported capabilities at 1.0.0 and evaluates SemVer ranges without dependencies", () => {
+  it("exposes all 17 supported capabilities at 1.0.0 and evaluates SemVer ranges without dependencies", () => {
     expect(Object.keys(SUPPORTED_A4_CAPABILITIES).toSorted()).toEqual([
       "events.orchestration",
       "harness.acp.instructions",
+      "harness.instructions",
       "harness.mcp.exposure",
+      "harness.session.defaults",
+      "mcp.catalog.presentation",
+      "mcp.catalog.visibility",
+      "mcp.operations.invoke",
+      "mcp.results.observe",
+      "mcp.results.transform",
       "mcp.tools.deferred",
+      "mcp.tools.register",
       "orchestration.thread.read",
       "provider.beforeSpawn",
       "provider.fork.head",

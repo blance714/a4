@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "id": "a4-orchestration",
+  "name": "A4 Orchestration",
+  "version": "1.0.0",
+  "description": "High-efficiency subagent orchestration: short handles (e.g. sol-1, neon-1) with persistent follow-up reuse, unified model/effort selection, 120s bounded wait, and on-demand skill_load.",
+  "entry": "./index.mjs",
+  "capabilities": {
+    "harness.session.defaults": "^1.0",
+    "harness.instructions": "^1.0",
+    "mcp.catalog.visibility": "^1.0",
+    "mcp.tools.register": "^1.0",
+    "mcp.operations.invoke": "^1.0"
+  },
+  "permissions": {
+    "fs": [],
+    "network": [],
+    "subprocess": [],
+    "secrets": [],
+    "harness": {
+      "roles": ["main", "subagent"],
+      "sections": ["orchestration", "subagent", "deferred_proxy"],
+      "deferSkills": true
+    },
+    "mcp": {
+      "roles": ["main", "subagent"],
+      "visibility": [
+        [
+          "agent_run",
+          "agent_cancel",
+          "skill_load",
+          "delegate_task",
+          "orchestrator_capabilities",
+          "task_status",
+          "task_cancel"
+        ]
+      ],
+      "tools": {
+        "agent_run": {
+          "roles": ["main"],
+          "operations": [
+            "orchestration.capabilities",
+            "orchestration.delegate",
+            "orchestration.resolve",
+            "orchestration.send",
+            "orchestration.taskStatus"
+          ],
+          "maxDeadlineMs": 300000
+        },
+        "agent_cancel": {
+          "roles": ["main"],
+          "operations": ["orchestration.resolve", "orchestration.cancel"],
+          "maxDeadlineMs": 15000
+        },
+        "skill_load": {
+          "roles": ["main", "subagent"],
+          "operations": ["skills.list", "skills.read"],
+          "maxDeadlineMs": 15000
+        }
+      },
+      "remoteDelegation": false
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "defaultWaitMs": {
+        "type": "integer",
+        "default": 120000,
+        "minimum": 0,
+        "maximum": 300000,
+        "description": "Default wait window (ms) when agent_run is called with wait=\"auto\" or omitted."
+      },
+      "deferSubagentSkills": {
+        "type": "boolean",
+        "default": true,
+        "description": "Suppress eager skill dumps on subagents and serve authorized skills on demand via skill_load."
+      },
+      "hideLegacyOrchestrationTools": {
+        "type": "boolean",
+        "default": true,
+        "description": "Hide legacy delegate_task/orchestrator_capabilities/task_status/task_cancel from discovery while agent_run and agent_cancel are active."
+      }
+    },
+    "additionalProperties": false
+  }
+}
