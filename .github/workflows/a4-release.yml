@@ -609,11 +609,15 @@ jobs:
 
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --repo "${{ github.repository }}" --clobber
-            gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file "$NOTES_FILE" --prerelease=false --latest
+            gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file "$NOTES_FILE" --draft=false --prerelease=false --latest
           else
+            target_args=()
+            if ! git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then
+              target_args=(--target "$COMMIT_SHA")
+            fi
             gh release create "$TAG" release-assets/* \
               --repo "${{ github.repository }}" \
-              --target "$COMMIT_SHA" \
+              "${target_args[@]}" \
               --title "A4 ${VERSION}" \
               --notes-file "$NOTES_FILE" \
               --prerelease=false \
