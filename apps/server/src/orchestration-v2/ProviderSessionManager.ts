@@ -51,7 +51,9 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import { resolveA4SessionSkillDefault } from "../a4Plugins/McpPluginRuntime.ts";
 import { normalizeModelMetricLabel } from "../observability/Attributes.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import {
   providerSessionsTotal,
   providerTurnDuration,
@@ -612,6 +614,7 @@ export const layerWithOptions = (
       const agentScope = yield* AgentScope;
       const internetAddress = yield* HostProcess.InternetAddress;
       const networkInterfaces = yield* HostProcess.NetworkInterfaces;
+      const providerRegistryOpt = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
       const portDiscovery = yield* Effect.serviceOption(PortScanner.PortDiscovery);
       const hasListeningAgentServerFor = (threadIds: ReadonlySet<ThreadId>) =>
         Option.isNone(portDiscovery) || threadIds.size === 0
@@ -934,10 +937,50 @@ export const layerWithOptions = (
             if (Option.getOrElse(backgroundWait, () => false)) {
               capabilities.add("background-wait");
             }
-            const subagent = yield* projectionStore.getThread(threadId).pipe(
-              Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
-              Effect.orElseSucceed(() => false),
+            const threadRecord = yield* projectionStore.getThread(threadId).pipe(Effect.option);
+            const subagent = Option.isSome(threadRecord)
+              ? threadRecord.value.lineage.relationshipToParent === "subagent"
+              : false;
+            const adapterDriver = yield* registry.get(providerInstanceId).pipe(
+              Effect.map((adapter) => adapter.driver),
+              Effect.orElseSucceed(() => String(providerInstanceId).split(":")[0] ?? ""),
             );
+            let effectiveTools = tools;
+            const discoveredSkillNames: Array<string> = [];
+            if (Option.isSome(providerRegistryOpt)) {
+              const providers = yield* providerRegistryOpt.value.getProviders.pipe(
+                Effect.orElseSucceed(() => []),
+              );
+              const matchingProvider = providers.find((p) => p.instanceId === providerInstanceId);
+              if (matchingProvider !== undefined) {
+                for (const skill of matchingProvider.skills) {
+                  if (skill.enabled !== false) discoveredSkillNames.push(skill.name);
+                }
+                for (const snapshot of matchingProvider.workspaceSnapshots ?? []) {
+                  for (const skill of snapshot.skills) {
+                    if (skill.enabled !== false) discoveredSkillNames.push(skill.name);
+                  }
+                }
+              }
+            }
+            const pluginSkillDefault = resolveA4SessionSkillDefault({
+              role: subagent ? "subagent" : "main",
+              driver: adapterDriver,
+              discovery: "full",
+              hasMcp: true,
+              discoveredSkillNames,
+              baseDisabledSkills: tools.disabledSkills,
+              threadSkillOverrides: Option.isSome(threadRecord)
+                ? threadRecord.value.toolOverrides?.skills
+                : undefined,
+            });
+            if (pluginSkillDefault !== undefined) {
+              effectiveTools = agentTools(
+                tools.servers,
+                pluginSkillDefault.disabledSkills,
+                tools.disabledAgentMcpServers,
+              );
+            }
             const existing = yield* mcpSessions.read(threadId);
             if (existing !== undefined) {
               // Reserve before async validation so release cannot revoke between validation and reservation.
@@ -974,7 +1017,7 @@ export const layerWithOptions = (
                     ...existing,
                     mcpProject,
                     ...gatewayHooks(threadId, routedFingerprint),
-                    tools: yield* routeThroughGateway(existing, tools),
+                    tools: yield* routeThroughGateway(existing, effectiveTools),
                   });
                 }).pipe(
                   Effect.onInterrupt(() =>
@@ -1009,7 +1052,7 @@ export const layerWithOptions = (
               subagent,
               mcpProject,
               ...gatewayHooks(threadId, routedFingerprint),
-              tools: yield* routeThroughGateway(credential.config, tools),
+              tools: yield* routeThroughGateway(credential.config, effectiveTools),
               hasPendingWake: Effect.gen(function* () {
                 // Before the watches: a command gone from here has already ended its watch.
                 const agentEnds = [

@@ -12291,7 +12291,6 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               text = needsInstructions
                 ? formatAcpPromptWithInstructionSections(messageText, instructionSections)
                 : messageText;
-              markInstructionDelivered = needsInstructions;
               runtimeInstructionsToSend =
                 needsRuntimeInstructions &&
                 runtimeSection !== undefined &&

@@ -13,10 +13,330 @@ export type A4CapabilityId =
   | "provider.beforeSpawn"
   | "harness.acp.instructions"
   | "harness.mcp.exposure"
+  | "harness.session.defaults"
+  | "harness.instructions"
   | "mcp.tools.deferred"
+  | "mcp.catalog.visibility"
+  | "mcp.catalog.presentation"
+  | "mcp.results.transform"
+  | "mcp.results.observe"
+  | "mcp.tools.register"
+  | "mcp.operations.invoke"
   | "events.orchestration"
   | "ui.panel"
   | "orchestration.thread.read";
+
+export type A4JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | ReadonlyArray<A4JsonValue>
+  | { readonly [key: string]: A4JsonValue };
+
+export type A4JsonObject = { readonly [key: string]: A4JsonValue };
+
+export type A4ObjectJsonSchema = A4JsonObject & { readonly type: "object" };
+
+export type A4McpRole = "main" | "subagent";
+
+export type A4McpDiscoveryMode = "full" | "native" | "deferred" | "deferred-proxy";
+
+export type A4McpMatch = ReadonlyArray<string> | { readonly prefix: string };
+
+export interface A4McpWhen {
+  readonly role?: A4McpRole;
+  readonly driver?: string | ReadonlyArray<string>;
+  readonly discovery?: A4McpDiscoveryMode;
+  readonly platform?: "darwin" | "linux" | "win32";
+  readonly hasMcp?: boolean;
+  readonly hasBrowserTools?: boolean;
+  readonly hasDeviceTools?: boolean;
+}
+
+export interface A4ContributionCondition {
+  readonly id: string;
+  readonly when?: A4McpWhen;
+  readonly requiresTools?: ReadonlyArray<string>;
+}
+
+export type A4McpVisibility = "eager" | "deferred" | "hidden";
+
+export interface A4McpCatalogRule extends A4ContributionCondition {
+  readonly match: A4McpMatch;
+  readonly visibility: A4McpVisibility;
+}
+
+export interface A4McpCatalogPatch extends A4ContributionCondition {
+  readonly match: A4McpMatch;
+  readonly description?: string;
+  readonly parameterDescriptions?: Readonly<Record<string, string | null>>;
+  readonly guidance?: { readonly id: string; readonly text: string };
+}
+
+export interface A4McpCatalogContribution {
+  readonly rules?: ReadonlyArray<A4McpCatalogRule>;
+  readonly patches?: ReadonlyArray<A4McpCatalogPatch>;
+}
+
+export type A4HarnessSection =
+  | "orchestration"
+  | "subagent"
+  | "browser"
+  | "devices"
+  | "deferred_proxy"
+  | "acp_fallback";
+
+export type A4HarnessSlot = "catalog" | "skillNames" | "skillCount" | "eagerNames";
+
+export type A4HarnessFragment = string | { readonly slot: A4HarnessSlot };
+
+export type A4HarnessInstructionPatch = A4ContributionCondition & {
+  readonly section: A4HarnessSection;
+} & (
+    | { readonly action: "omit" }
+    | {
+        readonly action: "replace" | "append";
+        readonly content: ReadonlyArray<A4HarnessFragment>;
+      }
+  );
+
+export interface A4HarnessSessionRule extends A4ContributionCondition {
+  readonly skills: {
+    readonly delivery: "on-demand";
+    readonly via: string;
+    readonly match?: A4McpMatch;
+  };
+}
+
+export type A4McpOperationName =
+  | "orchestration.capabilities"
+  | "orchestration.delegate"
+  | "orchestration.resolve"
+  | "orchestration.send"
+  | "orchestration.awaitTask"
+  | "orchestration.taskStatus"
+  | "orchestration.cancel"
+  | "skills.list"
+  | "skills.read";
+
+export interface A4McpTaskRef {
+  readonly taskId: string;
+  readonly revision: string;
+  readonly alias?: string;
+}
+
+export type A4McpTaskStatus =
+  | "queued"
+  | "starting"
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "interrupted";
+
+export interface A4McpTaskSnapshot extends A4McpTaskRef {
+  readonly status: A4McpTaskStatus;
+  readonly canFollowUp: boolean;
+  readonly model?: string;
+  readonly executedModel?: string;
+  readonly providerInstanceId?: string;
+  readonly link?: string;
+  readonly summary?: string;
+  readonly truncated?: boolean;
+  readonly hasPendingQuestion?: boolean;
+  readonly pendingApproval?: string;
+}
+
+export interface A4McpTaskObservation {
+  readonly task: A4McpTaskSnapshot;
+  readonly reason: "accepted" | "terminal" | "paused" | "timeout";
+}
+
+export interface A4McpOperationTarget {
+  readonly providerInstanceId?: string;
+  readonly model?: string;
+  readonly environmentId?: string;
+  readonly projectId?: string;
+  readonly options?: Readonly<Record<string, string | number | boolean>>;
+}
+
+export interface A4McpDelegateOperationInput {
+  readonly key: string;
+  readonly task: string;
+  readonly alias?: string;
+  readonly target?: A4McpOperationTarget;
+  readonly title?: string;
+  readonly role?: "implementation" | "research" | "review" | "design" | "test" | "general";
+  readonly isolation?: "shared" | "worktree";
+  readonly runtimeMode?:
+    | "inherit"
+    | "approval-required"
+    | "auto-accept-edits"
+    | "auto"
+    | "full-access";
+  readonly interactionMode?: "inherit" | "default" | "plan";
+  readonly waitMs?: number;
+}
+
+export interface A4McpSendOperationInput {
+  readonly key: string;
+  readonly ref: A4McpTaskRef;
+  readonly message: string;
+  readonly mode?: "auto" | "steer" | "queue";
+  readonly freshContext?: boolean;
+  readonly waitMs?: number;
+}
+
+export interface A4McpSkillItem {
+  readonly skillId: string;
+  readonly name: string;
+  readonly description: string;
+  readonly hasFile: boolean;
+}
+
+export interface A4McpModelCapability {
+  readonly providerInstanceId: string;
+  readonly driver: string;
+  readonly model: string;
+  readonly label: string;
+  readonly canRunChildTask: boolean;
+  readonly options: ReadonlyArray<{
+    readonly id: string;
+    readonly values: ReadonlyArray<string | number | boolean>;
+  }>;
+}
+
+export interface A4McpPage<T> {
+  readonly items: ReadonlyArray<T>;
+  readonly nextCursor?: string;
+}
+
+export interface A4McpOperationMap {
+  readonly orchestration: {
+    readonly capabilities: (input: {
+      readonly search?: string;
+      readonly cursor?: string;
+    }) => Promise<A4McpPage<A4McpModelCapability>>;
+    readonly delegate: (input: A4McpDelegateOperationInput) => Promise<A4McpTaskObservation>;
+    readonly resolve: (input: { readonly alias: string }) => Promise<A4McpTaskRef>;
+    readonly send: (input: A4McpSendOperationInput) => Promise<A4McpTaskObservation>;
+    readonly awaitTask: (input: {
+      readonly ref: A4McpTaskRef;
+      readonly timeoutMs: number;
+    }) => Promise<A4McpTaskObservation>;
+    readonly taskStatus: (input: { readonly ref: A4McpTaskRef }) => Promise<A4McpTaskSnapshot>;
+    readonly cancel: (input: {
+      readonly key: string;
+      readonly ref: A4McpTaskRef;
+      readonly reason?: string;
+    }) => Promise<{
+      readonly taskId: string;
+      readonly status: string;
+      readonly cancelled: boolean;
+    }>;
+  };
+  readonly skills: {
+    readonly list: (input: { readonly cursor?: string }) => Promise<A4McpPage<A4McpSkillItem>>;
+    readonly read: (input: { readonly skillId: string; readonly maxBytes?: number }) => Promise<{
+      readonly name: string;
+      readonly content: string;
+      readonly truncated: boolean;
+      readonly baseUri?: string;
+    }>;
+  };
+}
+
+export type A4McpToolResult =
+  | { readonly ok: true; readonly data: A4JsonObject }
+  | { readonly ok: false; readonly message: string; readonly code?: string };
+
+export interface A4McpToolCallContext {
+  readonly signal: AbortSignal;
+  readonly remainingMs: () => number;
+  readonly operations: Partial<A4McpOperationMap>;
+}
+
+export interface A4McpToolRegistrationDescriptor {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: A4ObjectJsonSchema;
+  readonly outputSchema: A4ObjectJsonSchema;
+  readonly operations: ReadonlyArray<A4McpOperationName>;
+  readonly deadlineMs: number;
+  readonly requestIdParameter?: string;
+}
+
+export interface A4McpToolDefinition extends A4McpToolRegistrationDescriptor {
+  readonly execute: (
+    input: A4JsonObject,
+    call: A4McpToolCallContext,
+  ) => Promise<A4McpToolResult> | A4McpToolResult;
+}
+
+export interface A4McpTextBlock {
+  readonly id: string;
+  readonly text: string;
+}
+
+export interface A4McpTextView {
+  readonly name: string;
+  readonly blocks: ReadonlyArray<A4McpTextBlock>;
+}
+
+export type A4McpTextTransformHandler = (
+  view: A4McpTextView,
+  signal: AbortSignal,
+) => Promise<ReadonlyArray<A4McpTextBlock>> | ReadonlyArray<A4McpTextBlock>;
+
+export interface A4McpExecutionEvent {
+  readonly name: string;
+  readonly outcome: "success" | "error" | "cancelled" | "denied";
+  readonly durationMs: number;
+}
+
+export interface A4McpTextTransformDescriptor {
+  readonly id: string;
+  readonly match: ReadonlyArray<string>;
+}
+
+export interface A4McpObserveDescriptor {
+  readonly id: string;
+  readonly match: ReadonlyArray<string>;
+}
+
+export interface A4PluginContributionsSnapshot {
+  readonly sessionDefaults: ReadonlyArray<A4HarnessSessionRule>;
+  readonly instructionPatches: ReadonlyArray<A4HarnessInstructionPatch>;
+  readonly catalogRules: ReadonlyArray<A4McpCatalogRule>;
+  readonly catalogPatches: ReadonlyArray<A4McpCatalogPatch>;
+  readonly tools: ReadonlyArray<A4McpToolRegistrationDescriptor>;
+  readonly textTransforms: ReadonlyArray<A4McpTextTransformDescriptor>;
+  readonly observers: ReadonlyArray<A4McpObserveDescriptor>;
+}
+
+export interface A4HarnessPermissions {
+  readonly roles: ReadonlyArray<A4McpRole>;
+  readonly sections?: ReadonlyArray<A4HarnessSection>;
+  readonly deferSkills?: boolean;
+}
+
+export interface A4McpToolPermissionEntry {
+  readonly roles: ReadonlyArray<A4McpRole>;
+  readonly operations: ReadonlyArray<A4McpOperationName>;
+  readonly maxDeadlineMs: number;
+}
+
+export interface A4McpPermissions {
+  readonly roles: ReadonlyArray<A4McpRole>;
+  readonly visibility?: ReadonlyArray<A4McpMatch>;
+  readonly presentation?: ReadonlyArray<A4McpMatch>;
+  readonly transform?: ReadonlyArray<string>;
+  readonly observe?: ReadonlyArray<string>;
+  readonly tools?: Readonly<Record<string, A4McpToolPermissionEntry>>;
+  readonly remoteDelegation?: boolean;
+}
 
 export type A4PluginTrustTier = "official" | "local-dev" | "community";
 
@@ -41,6 +361,17 @@ export interface A4PluginPermissionsV2 {
   readonly network?: ReadonlyArray<string>;
   readonly subprocess?: ReadonlyArray<string>;
   readonly secrets?: ReadonlyArray<string>;
+  readonly harness?: A4HarnessPermissions;
+  readonly mcp?: A4McpPermissions;
+}
+
+export interface A4NormalizedPluginPermissionsV2 {
+  readonly fs: ReadonlyArray<A4FsScopeGrant>;
+  readonly network: ReadonlyArray<string>;
+  readonly subprocess: ReadonlyArray<string>;
+  readonly secrets: ReadonlyArray<string>;
+  readonly harness?: A4HarnessPermissions;
+  readonly mcp?: A4McpPermissions;
 }
 
 export interface A4LegacyPluginPermissions {
@@ -71,7 +402,7 @@ export interface A4PluginManifestV2 {
   readonly homepage?: string;
   readonly entry: string;
   readonly capabilities: Readonly<Record<string, string>>;
-  readonly permissions: Required<A4PluginPermissionsV2>;
+  readonly permissions: A4NormalizedPluginPermissionsV2;
   readonly panels?: ReadonlyArray<A4PluginPanelManifestEntry>;
   readonly configSchema?: Readonly<Record<string, unknown>>;
   readonly legacyApiVersion?: 1;
@@ -354,8 +685,29 @@ export interface A4PluginContext<TConfig = Record<string, unknown>> {
   };
 }
 
+export interface A4ContributionContext<TConfig = Record<string, unknown>> {
+  readonly config: TConfig;
+  readonly harness: {
+    readonly configureSessionDefaults: (rules: ReadonlyArray<A4HarnessSessionRule>) => void;
+    readonly configureInstructions: (patches: ReadonlyArray<A4HarnessInstructionPatch>) => void;
+  };
+  readonly mcp: {
+    readonly configureCatalog: (input: A4McpCatalogContribution) => void;
+    readonly registerTool: (def: A4McpToolDefinition) => void;
+    readonly transformModelText: (
+      filter: A4McpTextTransformDescriptor,
+      handler: A4McpTextTransformHandler,
+    ) => void;
+    readonly observeExecution: (
+      filter: A4McpObserveDescriptor,
+      handler: (event: A4McpExecutionEvent) => void,
+    ) => void;
+  };
+}
+
 export interface A4PluginDefinition<TConfig = Record<string, unknown>> {
-  readonly setup: (ctx: A4PluginContext<TConfig>) => Promise<void> | void;
+  readonly setup?: (ctx: A4PluginContext<TConfig>) => Promise<void> | void;
+  readonly contribute?: (ctx: A4ContributionContext<TConfig>) => void;
   readonly teardown?: () => Promise<void> | void;
 }
 

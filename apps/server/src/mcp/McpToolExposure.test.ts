@@ -328,12 +328,8 @@ describe("McpToolExposure", () => {
         assert.equal(listChangedCount, 1);
         assert.isTrue(exposure.isListed("sess-2", "preview_open", "deferred"));
 
-        const firstGuidance = exposure.takeGuidance("sess-1", proxySelected);
-        assert.isDefined(firstGuidance);
-        assert.include(firstGuidance ?? "", "Devices (`device_*`)");
-        assert.include(firstGuidance ?? "", "Visuals (`html_preview` / `html_render`)");
+        // Without plugin catalog patches, takeGuidance returns undefined (vanilla neutrality).
         assert.isUndefined(exposure.takeGuidance("sess-1", proxySelected));
-        assert.isDefined(exposure.takeGuidance("sess-other", proxySelected));
 
         const visualsByFamily = yield* exposure.search("sess-family", "visuals", {
           mode: "deferred-proxy",
@@ -349,6 +345,14 @@ describe("McpToolExposure", () => {
           authByFamily.map((t) => t.name),
           "request_secret",
         );
+
+        // Vanilla default direct tools when no plugin catalog overrides visibility.
+        assert.isTrue(exposure.isListed("sess-top", "delegate_task", "deferred-proxy"));
+        assert.isTrue(exposure.isListed("sess-top", "orchestrator_capabilities", "deferred-proxy"));
+        assert.isTrue(exposure.isListed("sess-top", "task_status", "deferred-proxy"));
+        assert.isTrue(exposure.isListed("sess-top", TOOL_SEARCH, "deferred-proxy"));
+        assert.isTrue(exposure.isListed("sess-top", TOOL_CALL, "deferred-proxy"));
+        assert.isFalse(exposure.isListed("sess-top", "preview_open", "deferred-proxy"));
       }),
   );
 });

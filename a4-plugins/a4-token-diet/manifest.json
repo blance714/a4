@@ -2,17 +2,48 @@
   "schema": 1,
   "id": "a4-token-diet",
   "name": "A4 Token Diet",
-  "version": "0.1.0",
-  "description": "Prefix-safe ACP instruction diet: deduplicates across idle/server restarts, trims OS-irrelevant fallback boilerplate, condenses verbose device/browser manuals, and injects a frozen All-or-Count deferred tool catalog.",
+  "version": "0.2.0",
+  "description": "Cross-driver token efficiency plugin: compacts verbose browser/device/fallback instructions, appends a frozen deferred tool catalog, slims upstream MCP tool descriptions with JIT domain manuals, and compacts model-facing JSON tool text.",
   "entry": "./index.mjs",
   "capabilities": {
-    "harness.acp.instructions": "^1.0"
+    "harness.acp.instructions": "^1.0",
+    "harness.instructions": "^1.0",
+    "mcp.catalog.presentation": "^1.0",
+    "mcp.results.transform": "^1.0"
   },
   "permissions": {
     "fs": [],
     "network": [],
     "subprocess": [],
-    "secrets": []
+    "secrets": [],
+    "harness": {
+      "roles": ["main", "subagent"],
+      "sections": ["browser", "devices", "acp_fallback", "deferred_proxy"]
+    },
+    "mcp": {
+      "roles": ["main", "subagent"],
+      "presentation": [
+        { "prefix": "preview_" },
+        { "prefix": "device_" },
+        { "prefix": "html_" },
+        { "prefix": "t3_thread_" },
+        { "prefix": "t3_environment_" },
+        { "prefix": "t3_mcp_" },
+        { "prefix": "pull_request_" },
+        { "prefix": "t3_project_" },
+        ["create_threads", "request_secret", "schedule_task", "list_issues", "read_issue"]
+      ],
+      "transform": [
+        "html_render",
+        "t3_thread_read",
+        "t3_thread_list",
+        "list_issues",
+        "read_issue",
+        "t3_project_list",
+        "t3_environment_links",
+        "pull_request_list"
+      ]
+    }
   },
   "configSchema": {
     "type": "object",
@@ -36,6 +67,21 @@
         "type": "boolean",
         "default": true,
         "description": "Append a frozen compact <t3_deferred_tool_catalog> for 1-shot tool_search(\"select:...\") discovery."
+      },
+      "compactToolDescriptions": {
+        "type": "boolean",
+        "default": true,
+        "description": "Trim verbose upstream MCP tool descriptions while keeping full parameter schemas and search recall."
+      },
+      "deliverJitGuidance": {
+        "type": "boolean",
+        "default": true,
+        "description": "Deliver concise domain manuals once per session when tool_search matches browser, device, visuals, thread, auth, or automation tools."
+      },
+      "compactToolOutputs": {
+        "type": "boolean",
+        "default": true,
+        "description": "Strip null fields and UI-only metadata from model-facing JSON tool output text without altering structuredContent or binary media."
       }
     },
     "additionalProperties": false

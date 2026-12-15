@@ -6,6 +6,9 @@ import * as Effect from "effect/Effect";
 
 const ANTIGRAVITY_DRIVER = ProviderDriverKind.make("antigravity");
 
+import { renderDeferredToolCatalog } from "../mcp/McpToolExposure.ts";
+import { compileA4HarnessInstructions } from "./McpPluginRuntime.ts";
+import type { A4HarnessSection } from "./PluginTypes.ts";
 import {
   ensureDefaultA4PluginsLoaded,
   getDefaultA4PluginManager,
@@ -35,6 +38,19 @@ export interface A4AntigravityFlavorHooks extends Pick<
   readonly multiplexSessions?: boolean;
 }
 
+const PATCHABLE_HARNESS_SECTIONS: ReadonlySet<string> = new Set<A4HarnessSection>([
+  "orchestration",
+  "subagent",
+  "browser",
+  "devices",
+  "deferred_proxy",
+  "acp_fallback",
+]);
+
+function isPatchableHarnessSection(id: string): id is A4HarnessSection {
+  return PATCHABLE_HARNESS_SECTIONS.has(id);
+}
+
 export function buildA4AntigravityFlavorHooks(input: {
   readonly profileDirectory: string;
   readonly pluginRuntime?: A4PluginRuntime;
@@ -51,6 +67,11 @@ export function buildA4AntigravityFlavorHooks(input: {
       : hasProviderForkHandler("antigravity");
   const hasTransformAcpInstructions =
     manager?.hasDriverCapability("harness.acp.instructions") === true;
+  const hasInstructionContributions =
+    manager !== undefined &&
+    manager
+      .getPluginContributions()
+      .some((entry) => entry.contributions.instructionPatches.length > 0);
 
   const runRewind = (args: { readonly sessionId: string; readonly beforeMs: number }) => {
     if (pluginRuntime !== undefined) {
@@ -118,6 +139,8 @@ export function buildA4AntigravityFlavorHooks(input: {
   };
 
   return {
+    idleTimeoutMs: A4_ANTIGRAVITY_IDLE_TIMEOUT_MS,
+    multiplexSessions: true,
     ...(hasRollback
       ? {
           rewindSession: ({ sessionId, beforeMs }) =>
@@ -146,13 +169,69 @@ export function buildA4AntigravityFlavorHooks(input: {
             }),
         }
       : {}),
-    ...(hasTransformAcpInstructions && manager !== undefined
+    ...((hasTransformAcpInstructions || hasInstructionContributions) && manager !== undefined
       ? {
-          idleTimeoutMs: A4_ANTIGRAVITY_IDLE_TIMEOUT_MS,
-          multiplexSessions: true,
           transformAcpInstructions: (args) =>
-            Effect.promise(() =>
-              manager
+            Effect.promise(async () => {
+              let workingSections = args.sections;
+              const discovery =
+                args.toolExposure === "deferred-proxy"
+                  ? "deferred-proxy"
+                  : args.toolExposure === "deferred"
+                    ? "deferred"
+                    : "full";
+              const patchableInput = workingSections.filter(
+                (sec): sec is { readonly id: A4HarnessSection; readonly content: string } =>
+                  isPatchableHarnessSection(sec.id),
+              );
+              const compiled = compileA4HarnessInstructions({
+                context: {
+                  role: args.subagent === true ? "subagent" : "main",
+                  driver: "antigravity",
+                  discovery,
+                  platform: HostProcess.Platform.defaultValue(),
+                  hasMcp: args.hasT3Mcp,
+                  hasBrowserTools: workingSections.some((sec) => sec.id === "browser"),
+                  hasDeviceTools: args.hasDeviceTools,
+                },
+                baseSections: patchableInput,
+                manager,
+              });
+              if (compiled !== undefined) {
+                const catalogText =
+                  discovery === "deferred-proxy" || discovery === "deferred"
+                    ? renderDeferredToolCatalog(
+                        compiled.catalog.tools
+                          .filter(
+                            (tool) => tool.visibility !== "hidden" && tool.visibility !== "eager",
+                          )
+                          .map((tool) => ({
+                            name: tool.name,
+                            description: tool.description,
+                            inputSchema: tool.inputSchema,
+                            ...(tool.isEnabled === undefined ? {} : { isEnabled: tool.isEnabled }),
+                          })),
+                      )
+                    : "";
+                const rerendered = compiled.catalog.applyInstructionPatches(patchableInput, {
+                  ...(catalogText.length > 0 ? { catalog: catalogText } : {}),
+                  eagerNames: compiled.catalog.tools
+                    .filter((tool) => tool.visibility === "eager")
+                    .map((tool) => tool.name)
+                    .join(", "),
+                });
+                const nonPatchablePrefix = workingSections.filter(
+                  (sec) => sec.id === "interaction_mode",
+                );
+                const nonPatchableSuffix = workingSections.filter(
+                  (sec) => sec.id !== "interaction_mode" && !isPatchableHarnessSection(sec.id),
+                );
+                workingSections = [...nonPatchablePrefix, ...rerendered, ...nonPatchableSuffix];
+              }
+              if (!hasTransformAcpInstructions) {
+                return workingSections;
+              }
+              return await manager
                 .runTransformAcpInstructions({
                   driver: "antigravity",
                   interactionMode: args.interactionMode,
@@ -160,7 +239,7 @@ export function buildA4AntigravityFlavorHooks(input: {
                   hasT3Mcp: args.hasT3Mcp,
                   hasDeviceTools: args.hasDeviceTools,
                   ...(args.subagent === true ? { subagent: true } : {}),
-                  sections: args.sections,
+                  sections: workingSections,
                   ...(args.inheritedFromSessionId === undefined
                     ? {}
                     : { inheritedFromSessionId: args.inheritedFromSessionId }),
@@ -171,9 +250,9 @@ export function buildA4AntigravityFlavorHooks(input: {
                 })
                 .then(
                   (res) => res.sections,
-                  () => args.sections,
-                ),
-            ),
+                  () => workingSections,
+                );
+            }),
         }
       : {}),
   };

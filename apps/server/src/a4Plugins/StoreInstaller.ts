@@ -22,9 +22,9 @@ import {
 import { canonicalizeTargetPathSync, isPathWithinRootsSync } from "./PermissionGuard.ts";
 import type {
   A4ActiveVersionPointer,
+  A4NormalizedPluginPermissionsV2,
   A4PermissionRiskLevel,
   A4PluginManifestV2,
-  A4PluginPermissionsV2,
   A4PluginTrustTier,
 } from "./PluginTypes.ts";
 
@@ -37,14 +37,14 @@ const SAFE_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 export interface A4ApprovedPermissionsRecord {
   readonly version: string;
   readonly sha256: string;
-  readonly permissions: Required<A4PluginPermissionsV2>;
+  readonly permissions: A4NormalizedPluginPermissionsV2;
   readonly approvedAt?: string;
 }
 
 export interface A4PendingUpdateRecord {
   readonly version: string;
   readonly sha256: string;
-  readonly permissions: Required<A4PluginPermissionsV2>;
+  readonly permissions: A4NormalizedPluginPermissionsV2;
   readonly downloadUrl?: string;
   readonly sourceDir?: string;
   readonly stagedAt: string;
@@ -67,7 +67,7 @@ export interface A4MarketplaceCatalogEntry {
   readonly homepage?: string;
   readonly trustTier: A4PluginTrustTier;
   readonly capabilities: Readonly<Record<string, string>>;
-  readonly permissions: Required<A4PluginPermissionsV2>;
+  readonly permissions: A4NormalizedPluginPermissionsV2;
   readonly riskLevel: A4PermissionRiskLevel;
   readonly configSchema?: Readonly<Record<string, unknown>>;
   readonly localSourcePath?: string;
@@ -98,7 +98,7 @@ export interface A4InstalledPluginSlot {
   readonly linkPath?: string;
   readonly sha256?: string;
   readonly capabilities: Readonly<Record<string, string>>;
-  readonly permissions: Required<A4PluginPermissionsV2>;
+  readonly permissions: A4NormalizedPluginPermissionsV2;
   readonly configSchema?: Readonly<Record<string, unknown>>;
   readonly config: Readonly<Record<string, unknown>>;
   readonly pendingUpdate?: A4PendingUpdateRecord;
@@ -121,8 +121,8 @@ export type A4InstallResult =
       readonly version: string;
       readonly sha256: string;
       readonly manifest: A4PluginManifestV2;
-      readonly previousPermissions: Required<A4PluginPermissionsV2>;
-      readonly nextPermissions: Required<A4PluginPermissionsV2>;
+      readonly previousPermissions: A4NormalizedPluginPermissionsV2;
+      readonly nextPermissions: A4NormalizedPluginPermissionsV2;
     };
 
 export interface A4FolderInspectionEntry {
@@ -350,7 +350,7 @@ export function resolveA4RootDir(options?: {
   return NodePath.join(options?.homeDir ?? NodeOS.homedir(), ".a4");
 }
 
-function normalizePermissionsV2(raw: unknown, homeDir: string): Required<A4PluginPermissionsV2> {
+function normalizePermissionsV2(raw: unknown, homeDir: string): A4NormalizedPluginPermissionsV2 {
   const probe = parseA4PluginManifest(
     {
       schema: 1,
@@ -729,7 +729,7 @@ async function readAndValidatePluginDir(dir: string, homeDir: string): Promise<A
 
 function buildInspectableFolders(input: {
   readonly pluginId: string;
-  readonly permissions: Required<A4PluginPermissionsV2>;
+  readonly permissions: A4NormalizedPluginPermissionsV2;
   readonly a4RootDir: string;
   readonly homeDir: string;
 }): ReadonlyArray<A4InspectableFolderRef> {
