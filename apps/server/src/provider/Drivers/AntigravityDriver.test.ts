@@ -30,6 +30,7 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as TestClock from "effect/testing/TestClock";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
@@ -157,6 +158,13 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   const baseEnv = yield* HostProcess.Environment;
   const bundledCatalog = yield* ModelCatalog.ModelCatalog;
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-driver-" });
+  const isolatedHome = path.join(root, "home");
+  yield* fs.makeDirectory(isolatedHome, { recursive: true });
+  const instanceEnvironment = options.environment?.some((variable) => variable.name === "HOME")
+    ? options.environment
+    : [...(options.environment ?? []), { name: "HOME", value: isolatedHome }];
+  const configuredHome =
+    options.environment?.find((variable) => variable.name === "HOME")?.value ?? isolatedHome;
   const instanceId = ProviderInstanceId.make(path.basename(root));
   const mockAgentPath = yield* path.fromFileUrl(
     new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
@@ -165,7 +173,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   const directories = yield* resolveAntigravityInstanceDirectories(config.stateDir, instanceId);
   const profileDirectory = directories.profile;
   // Ends with the vendor CLI folder, so the driver appends nothing whatever the host PATH holds.
-  const instancePath = `${path.join(root, "instance-bin")}:${baseEnv.PATH ?? ""}:${baseEnv.HOME?.trim() || (yield* HostProcess.HomeDirectory)}/.local/bin`;
+  const instancePath = `${path.join(root, "instance-bin")}:${baseEnv.PATH ?? ""}:${configuredHome}/.local/bin`;
 
   const agentExecutables = new Set<string>();
   const makeExecutable = Effect.fn("AntigravityDriverTest.makeExecutable")(function* (
@@ -348,7 +356,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       { name: "GOOGLE_GENAI_USE_VERTEXAI", value: "true" },
       { name: "GEMINI_HOME", value: "/must-not-be-used" },
       { name: "BROWSER", value: "must-not-run" },
-      ...(options.environment ?? []),
+      ...instanceEnvironment,
     ].map((variable) => ({ ...variable, sensitive: false })),
   }).pipe(
     Effect.provideService(AntigravityInstallation.AntigravityInstallation, installation),
@@ -374,6 +382,9 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     );
   });
   const assertClosed = Effect.gen(function* () {
+    // Shared daemons stay warm for their idle grace; advance TestClock so they close.
+    yield* TestClock.adjust("2 minutes");
+    yield* Effect.yieldNow;
     for (const launch of launches) {
       yield* launch.handle.exitCode.pipe(Effect.ignore);
       expect(yield* launch.handle.isRunning).toBe(false);
@@ -572,6 +583,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
         // The agy CLI rejects `yolo` and `auto_edit`; it stays in `default` and T3 answers its requests.
         h.controls.selected = yield* h.makeExecutable("runtime cli", { initialMode: "auto_edit" });
+        const requestedModes: Array<unknown> = [];
         for (const runtimeMode of [
           "full-access",
           "auto-accept-edits",
@@ -611,7 +623,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
               ),
             ),
           ).not.toHaveProperty("permissions");
-          expect(h.launches.at(-1)?.args).toEqual([
+          expect(h.launches.filter((launch) => launch.agent).at(-1)?.args).toEqual([
             "acp",
             "--gemini-dir",
             h.profileDirectory,
@@ -620,8 +632,8 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             "--log-file",
             expect.stringMatching(/[/\\]antigravity-acp[/\\]log[/\\]acp-server-t3-[^/\\]+\.log$/),
           ]);
-          expect(
-            (yield* h.readRequests)
+          requestedModes.push(
+            ...(yield* h.readRequests)
               .slice(requestsBefore)
               .filter(
                 (request) =>
@@ -629,13 +641,14 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
                   request.params?.configId === "mode",
               )
               .map((request) => request.params?.value),
-          ).toEqual(["default"]);
+          );
         }
+        expect(requestedModes).toEqual(["default"]);
       }),
   );
 
   it.effect.skipIf(windowsHost)(
-    "gives a thread session its own T3 thread and MCP fallback environment",
+    "negotiates a thread session's T3 MCP config without thread env in the shared daemon",
     () =>
       Effect.gen(function* () {
         const h = yield* makeHarness({
@@ -659,8 +672,6 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           authorizationHeader: "Bearer antigravity-thread-token",
           browserToolsAvailable: false,
         });
-        // Running from source, the fallback entrypoint is this process's script.
-        const entrypoint = h.path.resolve(process.argv[1]!);
         yield* Effect.scoped(
           Effect.gen(function* () {
             const workspace = yield* h.fs.makeTempDirectoryScoped({ prefix: "t3-ag-environment-" });
@@ -682,19 +693,35 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
           }),
         );
 
-        // Gemini Enterprise can strip the native MCP servers, and the documented `acp-mcp-call`
-        // fallback reads these from the shell.
         const agentLaunches = h.launches.filter(
           (launch) => launch.command === h.first.executablePath,
         );
         expect(agentLaunches).toHaveLength(2);
-        expect(agentLaunches[1]?.environment).toMatchObject({
-          T3CODE_THREAD_ID: threadId,
-          T3_ACP_MCP_ENDPOINT: endpoint,
-          T3_ACP_MCP_AUTHORIZATION: "Bearer antigravity-thread-token",
-          T3_ACP_MCP_NODE: process.execPath,
-          T3_ACP_MCP_ENTRYPOINT: entrypoint,
-        });
+        // The thread's MCP settings travel with its ACP session, not the shared daemon process.
+        for (const key of [
+          "T3CODE_THREAD_ID",
+          "T3_ACP_MCP_ENDPOINT",
+          "T3_ACP_MCP_AUTHORIZATION",
+          "T3_ACP_MCP_NODE",
+          "T3_ACP_MCP_ENTRYPOINT",
+        ]) {
+          expect(agentLaunches[1]?.environment).not.toHaveProperty(key);
+        }
+        const threadSessionNew = (yield* h.readRequests)
+          .filter((request) => request.method === "session/new")
+          .at(-1);
+        expect(threadSessionNew?.params?.mcpServers).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              type: "stdio",
+              name: "t3-code",
+              env: expect.arrayContaining([
+                { name: "T3_ACP_MCP_ENDPOINT", value: endpoint },
+                { name: "T3_ACP_MCP_AUTHORIZATION", value: "Bearer antigravity-thread-token" },
+              ]),
+            }),
+          ]),
+        );
         // Model refresh and sign-in launches are not part of a thread.
         expect(agentLaunches[0]?.environment).toMatchObject({
           T3CODE_THREAD_ID: "thread-antigravity-ambient",

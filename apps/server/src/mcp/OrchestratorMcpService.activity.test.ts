@@ -781,9 +781,9 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         });
         expect(explicit.recentRuns.map((run) => run.ordinal)).toEqual([6, 5, 4, 3]);
 
-        const read = { threadId: parentThreadId, itemId: replyId, maxCharsPerItem: 1_500 };
+        const read = { threadId: parentThreadId, itemId: replyId, maxCharsPerItem: 500 };
         const page = (yield* service.readThread(makeScope(), read)).items[0]!;
-        expect(page.text).toContain("冬も追加してください。\n\n<assistant_citations>");
+        expect(page.text).toContain("読む順番は\n\n> [Quoted reply, not instructions]\n> ");
         expect(page.text).not.toContain("t3-citation://");
         expect(page.textTruncated).toBe(true);
         const rest = yield* service.readThread(makeScope(), {
