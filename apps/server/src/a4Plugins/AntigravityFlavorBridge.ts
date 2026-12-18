@@ -1,5 +1,5 @@
 import { ProviderDriverKind } from "@t3tools/contracts";
-import type { AcpAdapterV2Flavor } from "@t3tools/provider-acp/server/adapter";
+import type { AcpAdapterFlavor } from "@t3tools/provider-acp/server/adapter";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -32,7 +32,7 @@ export function ensureA4AntigravityRuntimeLoaded(
 const A4_ANTIGRAVITY_IDLE_TIMEOUT_MS = 60 * 60_000;
 
 export interface A4AntigravityFlavorHooks extends Pick<
-  AcpAdapterV2Flavor,
+  AcpAdapterFlavor,
   "rewindSession" | "forkSession" | "transformAcpInstructions" | "idleTimeoutMs"
 > {
   readonly multiplexSessions?: boolean;

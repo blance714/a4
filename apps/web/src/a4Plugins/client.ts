@@ -12,10 +12,9 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { AtomRegistry } from "effect/reactivity";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { msg } from "gt-react";
+import { mSource, msg } from "gt-react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
-import { m } from "../i18n/messages";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import type {
   A4ActivePluginPanelInfo,
@@ -49,7 +48,7 @@ function formatErrorBody(payload: unknown, fallbackStatus: number): string {
       return record.error;
     }
   }
-  return m(msg`Request failed (${{ status: fallbackStatus }})`);
+  return mSource(msg`Request failed (${{ status: fallbackStatus }})`);
 }
 
 const buildAuthHeaders = Effect.fn("a4Plugins.client.buildAuthHeaders")(function* (
@@ -65,7 +64,9 @@ const buildAuthHeaders = Effect.fn("a4Plugins.client.buildAuthHeaders")(function
   }
   const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
   if (Option.isNone(signer)) {
-    return Result.fail(m(msg("Relay DPoP authorization is unavailable for this environment.")));
+    return Result.fail(
+      mSource(msg("Relay DPoP authorization is unavailable for this environment.")),
+    );
   }
   const proof = yield* signer.value
     .createProof({
@@ -75,7 +76,7 @@ const buildAuthHeaders = Effect.fn("a4Plugins.client.buildAuthHeaders")(function
     })
     .pipe(Effect.option);
   if (Option.isNone(proof)) {
-    return Result.fail(m(msg("Failed to create DPoP request proof.")));
+    return Result.fail(mSource(msg("Failed to create DPoP request proof.")));
   }
   return Result.succeed({
     authorization: `DPoP ${authorization.accessToken}`,
@@ -111,7 +112,7 @@ const executeEnvironmentA4Request = Effect.fn("a4Plugins.client.executeRequest")
     .pipe(Effect.option);
 
   if (Option.isNone(preparedResult) || Option.isNone(preparedResult.value)) {
-    return { ok: false, error: m(msg("The selected environment is not connected.")) };
+    return { ok: false, error: mSource(msg("The selected environment is not connected.")) };
   }
 
   const prepared = preparedResult.value.value;
@@ -133,7 +134,7 @@ const executeEnvironmentA4Request = Effect.fn("a4Plugins.client.executeRequest")
       ? Result.succeed(baseRequest)
       : yield* HttpClientRequest.bodyJson(baseRequest, input.body).pipe(Effect.result);
   if (Result.isFailure(requestResult)) {
-    return { ok: false, error: m(msg("Failed to encode request payload.")) };
+    return { ok: false, error: mSource(msg("Failed to encode request payload.")) };
   }
 
   const sendEffect = httpClient.execute(requestResult.success);
@@ -159,7 +160,7 @@ const executeEnvironmentA4Request = Effect.fn("a4Plugins.client.executeRequest")
     return { ok: false, error: formatErrorBody(payload, response.status) };
   }
   if (payload === null || typeof payload !== "object") {
-    return { ok: false, error: m(msg("Server returned an unexpected non-JSON response.")) };
+    return { ok: false, error: mSource(msg("Server returned an unexpected non-JSON response.")) };
   }
   return { ok: true, data: payload as T };
 });
@@ -169,7 +170,7 @@ export async function runA4Request<T>(input: A4HttpRequestOptions): Promise<A4Ap
     Effect.flatMap((context) => Effect.provide(executeEnvironmentA4Request<T>(input), context)),
     Effect.orElseSucceed((): A4ApiResult<T> => ({
       ok: false,
-      error: m(msg("Environment connection runtime is not ready.")),
+      error: mSource(msg("Environment connection runtime is not ready.")),
     })),
   );
   return await Effect.runPromise(effect);

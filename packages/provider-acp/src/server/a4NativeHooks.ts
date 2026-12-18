@@ -119,7 +119,7 @@ export function normalizeAcpForkOutcome(result: AcpForkSessionResult): AcpNative
 }
 
 export function turnBelongsToOtherSession(
-  turn: ProviderAdapter.ProviderAdapterV2RollbackThreadInput["providerThreadTurns"][number],
+  turn: ProviderAdapter.ProviderAdapterRollbackThreadInput["providerThreadTurns"][number],
   nativeSessionId: string,
 ): boolean {
   if (turn.nativeThreadRef?.nativeId != null && turn.nativeThreadRef.nativeId !== nativeSessionId) {
@@ -136,7 +136,7 @@ export function turnBelongsToOtherSession(
 }
 
 export function rollbackBeforeMsForTarget(
-  input: ProviderAdapter.ProviderAdapterV2RollbackThreadInput,
+  input: ProviderAdapter.ProviderAdapterRollbackThreadInput,
   nativeSessionId: string,
 ): number | undefined {
   if (input.target.type !== "provider_turn") return undefined;

@@ -1,6 +1,6 @@
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
 import type { ScopedThreadRef } from "@t3tools/contracts";
-import { msg, T, useGT, Var } from "gt-react";
+import { mSource, msg, T, useGT, Var } from "gt-react";
 import { AlertTriangleIcon, CheckIcon, CopyIcon } from "lucide-react";
 import {
   createElement,
@@ -19,7 +19,6 @@ import { Separator } from "~/components/ui/separator";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { Spinner } from "~/components/ui/spinner";
 import { TooltipScrollDismissArea } from "~/components/ui/tooltip";
-import { m } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
 import { useQuietThreadShell } from "~/state/entities";
 import { compileA4UiWorkerBootstrapSource } from "./moduleRewrite";
@@ -942,7 +941,7 @@ export function A4RemotePanelHost({
         revokeBootstrapBlob();
         setStatus({
           key: panelInstanceKey,
-          error: err.message || m(msg("Plugin UI worker crashed unexpectedly.")),
+          error: err.message || mSource(msg("Plugin UI worker crashed unexpectedly.")),
         });
       };
     });

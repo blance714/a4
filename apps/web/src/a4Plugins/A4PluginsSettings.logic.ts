@@ -1,6 +1,4 @@
-import { msg } from "gt-react";
-
-import { m } from "../i18n/messages";
+import { mSource, msg } from "gt-react";
 import type {
   A4FsScopeGrant,
   A4MarketplacePluginItem,
@@ -46,7 +44,7 @@ export function riskBadgePresentation(risk: A4PermissionRiskLevel): RiskBadgePre
     case "L0":
       return {
         emoji: "🟢",
-        label: m(msg("L0 · Pure Sandbox")),
+        label: mSource(msg("L0 · Pure Sandbox")),
         shortLabel: "🟢 L0",
         badgeVariant: "success",
         requiresInstallConfirmation: false,
@@ -54,7 +52,7 @@ export function riskBadgePresentation(risk: A4PermissionRiskLevel): RiskBadgePre
     case "L1":
       return {
         emoji: "🟢",
-        label: m(msg("L1 · Scoped Sessions")),
+        label: mSource(msg("L1 · Scoped Sessions")),
         shortLabel: "🟢 L1",
         badgeVariant: "success",
         requiresInstallConfirmation: false,
@@ -62,7 +60,7 @@ export function riskBadgePresentation(risk: A4PermissionRiskLevel): RiskBadgePre
     case "L2":
       return {
         emoji: "🟡",
-        label: m(msg("L2 · Workspace / Network")),
+        label: mSource(msg("L2 · Workspace / Network")),
         shortLabel: "🟡 L2",
         badgeVariant: "warning",
         requiresInstallConfirmation: true,
@@ -70,7 +68,7 @@ export function riskBadgePresentation(risk: A4PermissionRiskLevel): RiskBadgePre
     case "L3":
       return {
         emoji: "🔴",
-        label: m(msg("L3 · Elevated Host Access")),
+        label: mSource(msg("L3 · Elevated Host Access")),
         shortLabel: "🔴 L3",
         badgeVariant: "error",
         requiresInstallConfirmation: true,
@@ -81,11 +79,11 @@ export function riskBadgePresentation(risk: A4PermissionRiskLevel): RiskBadgePre
 export function trustTierPresentation(tier: A4PluginTrustTier): TrustTierPresentation {
   switch (tier) {
     case "official":
-      return { label: m(msg("Official")), badgeVariant: "info" };
+      return { label: mSource(msg("Official")), badgeVariant: "info" };
     case "local-dev":
-      return { label: m(msg("DEV")), badgeVariant: "warning" };
+      return { label: mSource(msg("DEV")), badgeVariant: "warning" };
     case "community":
-      return { label: m(msg("Community")), badgeVariant: "secondary" };
+      return { label: mSource(msg("Community")), badgeVariant: "secondary" };
   }
 }
 
@@ -95,21 +93,21 @@ function describeFsGrant(grant: A4FsScopeGrant): PermissionSummaryItem {
     return {
       key: `fs:pluginData:${access}`,
       category: "fs",
-      label: m(msg`Plugin data (${{ access }})`),
+      label: mSource(msg`Plugin data (${{ access }})`),
     };
   }
   if (grant.scope === "activeWorkspace") {
     return {
       key: `fs:activeWorkspace:${grant.access}`,
       category: "fs",
-      label: m(msg`Active workspace (${{ access: grant.access }})`),
+      label: mSource(msg`Active workspace (${{ access: grant.access }})`),
     };
   }
   if (grant.scope === "customPath") {
     return {
       key: `fs:customPath:${grant.path}:${grant.access}`,
       category: "fs",
-      label: m(msg`Custom folder (${{ access: grant.access }}): ${{ path: grant.path }}`),
+      label: mSource(msg`Custom folder (${{ access: grant.access }}): ${{ path: grant.path }}`),
       detail: grant.reason,
     };
   }
@@ -131,21 +129,21 @@ export function summarizePermissions(
     items.push({
       key: `network:${host}`,
       category: "network",
-      label: m(msg`Network: ${{ host }}`),
+      label: mSource(msg`Network: ${{ host }}`),
     });
   }
   for (const bin of permissions.subprocess) {
     items.push({
       key: `subprocess:${bin}`,
       category: "subprocess",
-      label: m(msg`Subprocess: ${{ bin }}`),
+      label: mSource(msg`Subprocess: ${{ bin }}`),
     });
   }
   for (const secret of permissions.secrets) {
     items.push({
       key: `secret:${secret}`,
       category: "secrets",
-      label: m(msg`Secret: ${{ secret }}`),
+      label: mSource(msg`Secret: ${{ secret }}`),
     });
   }
   return items;

@@ -4,6 +4,7 @@ import {
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, RunId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import { mSource, msg } from "gt-react";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
@@ -823,7 +824,7 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                         kind: "a4-panel",
                         pluginId: "a4-context-inspector",
                         panelId: "context",
-                        title: m(msg("Context")),
+                        title: mSource(msg("Context")),
                         icon: "layers",
                       };
                       renamedSurfaceIds.set((surface as { id?: unknown }).id, migrated.id);
