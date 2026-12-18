@@ -31,12 +31,12 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
-  AcpProviderCapabilitiesV2,
-  makeAcpAdapterV2,
-  type AcpAdapterV2RuntimeInput,
+  AcpProviderCapabilities,
+  makeAcpAdapter,
+  type AcpAdapterRuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
-import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
-import { makeAntigravityAdapterV2 } from "../orchestration-v2/Adapters/AntigravityAdapterV2.ts";
+import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
+import { makeAntigravityAdapter } from "../orchestration-v2/Adapters/AntigravityAdapter.ts";
 import { createA4PluginRuntime } from "./PluginLoader.ts";
 
 const layerHost = TestProviderHost.layer().pipe(
@@ -154,19 +154,19 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
             const selfInvocation = yield* resolveSelfInvocation();
             const instanceId = ProviderInstanceId.make("acp-rewind-test");
             const driver = ProviderDriverKind.make("acp-test");
-            const runtimeInputs: Array<AcpAdapterV2RuntimeInput> = [];
+            const runtimeInputs: Array<AcpAdapterRuntimeInput> = [];
             const loadSessionCalls: Array<string> = [];
             const rewindCalls: Array<{ readonly sessionId: string; readonly beforeMs: number }> =
               [];
             let nextGeneratedSession = 1;
             let rewindMode: "committed" | "declined" | "recovery_required" = "committed";
 
-            const adapter = yield* makeAcpAdapterV2({
+            const adapter = yield* makeAcpAdapter({
               instanceId,
               selfInvocation,
               flavor: {
                 driver,
-                capabilities: AcpProviderCapabilitiesV2,
+                capabilities: AcpProviderCapabilities,
                 makeRuntime: (input) =>
                   Effect.sync(() => {
                     runtimeInputs.push(input);
@@ -196,7 +196,7 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
 
             const threadId = ThreadId.make("thread-acp-rewind");
             const modelSelection = { instanceId, model: "default" } as const;
-            const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
               runtimeMode: "full-access",
               interactionMode: "default",
               cwd: process.cwd(),
@@ -403,12 +403,12 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
           }> = [];
           let shouldFork = true;
 
-          const adapter = yield* makeAcpAdapterV2({
+          const adapter = yield* makeAcpAdapter({
             instanceId,
             selfInvocation,
             flavor: {
               driver,
-              capabilities: AcpProviderCapabilitiesV2,
+              capabilities: AcpProviderCapabilities,
               makeRuntime: () =>
                 Effect.succeed(makeFakeRuntime("source-session-1", { loadSessionCalls })),
               forkSession: (input) =>
@@ -425,7 +425,7 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
           const sourceThreadId = ThreadId.make("thread-acp-fork-source");
           const targetThreadId = ThreadId.make("thread-acp-fork-target");
           const modelSelection = { instanceId, model: "default" } as const;
-          const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
             runtimeMode: "full-access",
             interactionMode: "default",
             cwd: process.cwd(),
@@ -570,7 +570,7 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
 
                 const forkCalls: Array<{ readonly sessionId: string; readonly meta: unknown }> = [];
                 const closeCalls: Array<string> = [];
-                const nativeAdapter = yield* makeAntigravityAdapterV2({
+                const nativeAdapter = yield* makeAntigravityAdapter({
                   instanceId,
                   selfInvocation,
                   makeRuntime: () =>
@@ -595,7 +595,7 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
 
                 const threadId = ThreadId.make("thread-ag-native-fork");
                 const modelSelection = { instanceId, model: ANTIGRAVITY_DEFAULT_MODEL } as const;
-                const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
                   runtimeMode: "full-access",
                   interactionMode: "default",
                   cwd: process.cwd(),
@@ -713,7 +713,7 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
                 assert.deepEqual(closeCalls, ["ag-native-1"]);
 
                 // 3) An older runtime without `sessionCapabilities.fork` and without fallback plugins degrades cleanly
-                const legacyAdapter = yield* makeAntigravityAdapterV2({
+                const legacyAdapter = yield* makeAntigravityAdapter({
                   instanceId,
                   selfInvocation,
                   makeRuntime: () => Effect.succeed(makeFakeRuntime("ag-legacy-no-fork")),
@@ -786,7 +786,7 @@ export default definePlugin({
 
               const closeCalls: Array<string> = [];
               const multiplexFlags: Array<boolean | undefined> = [];
-              const adapter = yield* makeAntigravityAdapterV2({
+              const adapter = yield* makeAntigravityAdapter({
                 instanceId,
                 selfInvocation,
                 makeRuntime: (input) =>
@@ -802,7 +802,7 @@ export default definePlugin({
 
               const threadId = ThreadId.make("thread-ag-mux");
               const modelSelection = { instanceId, model: ANTIGRAVITY_DEFAULT_MODEL } as const;
-              const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
                 runtimeMode: "full-access",
                 interactionMode: "default",
                 cwd: process.cwd(),

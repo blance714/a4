@@ -17,10 +17,10 @@ import {
 } from "@t3tools/contracts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
-  AcpProviderCapabilitiesV2,
+  AcpProviderCapabilities,
   buildAcpInstructionSections,
   formatAcpPromptWithInstructionSections,
-  makeAcpAdapterV2,
+  makeAcpAdapter,
 } from "@t3tools/provider-acp/server/adapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -45,7 +45,7 @@ import {
   searchTools,
   type SearchableTool,
 } from "../mcp/McpToolExposure.ts";
-import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapterV2.testkit.ts";
+import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
 import { buildA4AntigravityFlavorHooks } from "./AntigravityFlavorBridge.ts";
 import { createA4PluginRuntime } from "./PluginLoader.ts";
 import { createA4PluginManager } from "./PluginManager.ts";
@@ -842,7 +842,7 @@ describe("A4 Phase 3 Token Diet & BM25 Disclosure Benchmarks", () => {
               const driver = ProviderDriverKind.make("antigravity");
               const threadId = ThreadId.make("thread-token-diet-e2e");
               const modelSelection = { instanceId, model: "default" } as const;
-              const defaultPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              const defaultPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
                 runtimeMode: "full-access",
                 interactionMode: "default",
                 cwd: process.cwd(),
@@ -863,7 +863,7 @@ describe("A4 Phase 3 Token Diet & BM25 Disclosure Benchmarks", () => {
               const openAndRunTurn = (
                 activeRuntime: ReturnType<typeof createA4PluginRuntime>,
                 ordinal: number,
-                policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+                policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
                 messageText: string,
                 existingThread?: OrchestrationV2ProviderThread,
                 turnModelSelection: {
@@ -881,12 +881,12 @@ describe("A4 Phase 3 Token Diet & BM25 Disclosure Benchmarks", () => {
                   assert.equal(flavorHooks.multiplexSessions, true);
 
                   const { multiplexSessions: _multiplex, ...acpFlavorHooks } = flavorHooks;
-                  const adapter = yield* makeAcpAdapterV2({
+                  const adapter = yield* makeAcpAdapter({
                     instanceId,
                     selfInvocation,
                     flavor: {
                       driver,
-                      capabilities: AcpProviderCapabilitiesV2,
+                      capabilities: AcpProviderCapabilities,
                       deferMcpTools: "proxy",
                       makeRuntime: () =>
                         Effect.succeed(
@@ -971,7 +971,7 @@ describe("A4 Phase 3 Token Diet & BM25 Disclosure Benchmarks", () => {
               assert.include(prompt2, "Hello turn 2 after restart");
 
               // Turn 3 switches to plan mode -> Plan instructions delivered cleanly, <runtime_info> still deduplicated!
-              const planPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              const planPolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
                 runtimeMode: "full-access",
                 interactionMode: "plan",
                 cwd: process.cwd(),
