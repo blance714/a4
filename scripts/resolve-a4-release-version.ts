@@ -43,7 +43,7 @@ export function computeNextA4Version(
 ): string {
   const normalizedBase = extractUpstreamBaseVersion(baseVersion);
   const pattern = new RegExp(`^v?${escapeRegExp(normalizedBase)}-a4\\.(\\d+)$`, "i");
-  let maxRevision = 0;
+  let maxRevision = -1;
   for (const tag of existingTags) {
     const match = pattern.exec(tag.trim());
     if (!match?.[1]) continue;
@@ -182,7 +182,7 @@ function main() {
     const cleaned = args.overrideVersion.replace(/^v/i, "");
     if (!A4_VERSION_RE.test(cleaned)) {
       throw new Error(
-        `Override version "${args.overrideVersion}" must match X.Y.Z-a4.N (for example 0.1.16-a4.1).`,
+        `Override version "${args.overrideVersion}" must match X.Y.Z-a4.N (for example 0.1.17-a4.0).`,
       );
     }
     version = cleaned;

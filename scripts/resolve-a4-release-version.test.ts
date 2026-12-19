@@ -30,29 +30,30 @@ it.layer(NodeServices.layer)("resolve-a4-release-version", (it) => {
     expect(extractUpstreamBaseVersion("0.1.16-nightly.20261214.12")).toBe("0.1.16");
   });
 
-  it("increments -a4.N per T3 base version and resets to a4.1 on a new T3 base", () => {
+  it("increments -a4.N per T3 base version and starts at a4.0 on a new T3 base", () => {
     const tags = ["v0.1.14-a4.1", "v0.1.14-a4.2", "v0.1.14-a4.10"];
     expect(computeNextA4Version("0.1.14", tags)).toBe("0.1.14-a4.11");
-    expect(computeNextA4Version("0.1.15", tags)).toBe("0.1.15-a4.1");
+    expect(computeNextA4Version("0.1.15", tags)).toBe("0.1.15-a4.0");
+    expect(computeNextA4Version("0.1.15", [...tags, "v0.1.15-a4.0"])).toBe("0.1.15-a4.1");
   });
 
   it("triggers auto-release only when upstream publishes a newer stable release than A4 has shipped", () => {
-    expect(highestReleasedBaseVersion(["v0.1.14-a4.2", "v0.1.15-a4.1"])).toBe("0.1.15");
+    expect(highestReleasedBaseVersion(["v0.1.14-a4.2", "v0.1.15-a4.0"])).toBe("0.1.15");
 
     expect(
       shouldAutoReleaseForUpstreamTag("v0.1.15", ["v0.1.14-a4.1", "v0.1.14-a4.2"], "0.1.15"),
     ).toMatchObject({
       shouldRelease: true,
       upstreamBaseVersion: "0.1.15",
-      nextVersion: "0.1.15-a4.1",
+      nextVersion: "0.1.15-a4.0",
     });
 
-    expect(shouldAutoReleaseForUpstreamTag("v0.1.15", ["v0.1.15-a4.1"], "0.1.15")).toMatchObject({
+    expect(shouldAutoReleaseForUpstreamTag("v0.1.15", ["v0.1.15-a4.0"], "0.1.15")).toMatchObject({
       shouldRelease: false,
     });
 
     expect(
-      shouldAutoReleaseForUpstreamTag("v0.1.16-nightly.20261214.1", ["v0.1.15-a4.1"], "0.1.16"),
+      shouldAutoReleaseForUpstreamTag("v0.1.16-nightly.20261214.1", ["v0.1.15-a4.0"], "0.1.16"),
     ).toMatchObject({
       shouldRelease: false,
     });
