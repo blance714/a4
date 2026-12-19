@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Optional explicit version (e.g. 0.1.16-a4.1). Leave blank to auto-increment X.Y.Z-a4.N."
+        description: "Optional explicit version (e.g. 0.1.17-a4.0). Leave blank to auto-increment X.Y.Z-a4.N (starting at a4.0)."
         required: false
         default: ""
         type: string

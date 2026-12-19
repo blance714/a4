@@ -178,6 +178,8 @@ jobs:
 
           gh release list --repo "${{ github.repository }}" --limit 100 --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/a4-tags.txt" || true
           git tag -l 'v*-a4.*' >> "$RUNNER_TEMP/a4-tags.txt" || true
+          git ls-remote --tags origin 'refs/tags/v*-a4.*' 2>/dev/null \
+            | awk '{sub(/^refs\/tags\//, "", $2); sub(/\^\{\}$/, "", $2); print $2}' >> "$RUNNER_TEMP/a4-tags.txt" || true
 
           DECISION_FILE="$RUNNER_TEMP/a4-release-decision.env"
           GITHUB_OUTPUT="$DECISION_FILE" node scripts/resolve-a4-release-version.ts \
