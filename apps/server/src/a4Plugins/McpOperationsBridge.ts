@@ -1,15 +1,12 @@
+import { NodeId, type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2DelegationAlias } from "@t3tools/contracts/orchestrationV2";
 import {
-  NodeId,
-  type OrchestrationV2DelegationAlias,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpDelegateTaskResult,
   type OrchestratorMcpTargetOptions,
-  type ProjectId,
-  type ServerProvider,
-  type ServerProviderSkill,
-  type ThreadId,
-  type ThreadToolOverrides,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { type ServerProvider, type ServerProviderSkill } from "@t3tools/contracts/server";
+import { type ThreadToolOverrides } from "@t3tools/contracts/agentTools";
 import { applyThreadToolOverrides, isSkillDisabled } from "@t3tools/shared/agentTools";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import type * as Context from "effect/Context";

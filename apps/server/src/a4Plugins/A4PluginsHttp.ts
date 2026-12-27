@@ -7,11 +7,10 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
-  ProjectId,
-  ThreadId,
   type AuthEnvironmentScope,
-  type OrchestrationV2ThreadProjection,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

@@ -12226,15 +12226,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             deliveredContext,
             isNativeSlashCommand,
           );
-          let text = isNativeSlashCommand || flavor.transformAcpInstructions !== undefined
-            ? messageText
-            : t3AcpPromptWithInstructions({
-                prompt: messageText,
-                state: instructionState,
-                ...(!hasInstructions || compactionMarker !== undefined
-                  ? {}
-                  : { previousState: instructionState }),
-              });
+          let text =
+            isNativeSlashCommand || flavor.transformAcpInstructions !== undefined
+              ? messageText
+              : t3AcpPromptWithInstructions({
+                  prompt: messageText,
+                  state: instructionState,
+                  ...(!hasInstructions || compactionMarker !== undefined
+                    ? {}
+                    : { previousState: instructionState }),
+                });
           const sessionSetup = yield* Ref.get(activeSessionSetup);
           // The live value includes the agent's default; only the spec's category is named as effort.
           const thoughtLevel = (yield* runtime.getConfigOptions).find(
@@ -12259,44 +12260,50 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             (compactionMarker !== undefined ||
               delivered?.runtimeInstructions?.landed !== true ||
               delivered.runtimeInstructions.digest !== runtimeInstructionsDigest);
-          let runtimeInstructionsToSend = needsRuntimeInstructions ? runtimeInstructions : undefined;
-          const needsInstructions = !isNativeSlashCommand && (!hasInstructions || compactionMarker !== undefined);
-          if (flavor.transformAcpInstructions !== undefined && (needsInstructions || needsRuntimeInstructions)) {
-              const candidateSections = [
-                ...(needsInstructions ? buildAcpInstructionSections(instructionState) : []),
-                ...(needsRuntimeInstructions
-                  ? [{ id: "runtime_info", content: runtimeInstructions }]
-                  : []),
-              ];
-              const inheritedFromSessionId = inheritedNativeSessions.get(sessionId);
-              const transformedSections = yield* flavor.transformAcpInstructions({
-                sessionId,
-                ...(inheritedFromSessionId === undefined ? {} : { inheritedFromSessionId }),
-                interactionMode: instructionState.interactionMode,
-                hasT3Mcp: instructionState.hasT3Mcp,
-                hasDeviceTools: instructionState.hasDeviceTools,
-                ...(instructionState.subagent === true ? { subagent: true } : {}),
-                ...(instructionState.toolExposure === undefined
-                  ? {}
-                  : { toolExposure: instructionState.toolExposure }),
-                ...(compactionMarker !== undefined ? { afterCompaction: true } : {}),
-                sections: candidateSections,
-              });
-              const runtimeSection = transformedSections.find(
-                (section) => section.id === "runtime_info",
-              );
-              const instructionSections = transformedSections.filter(
-                (section) => section.id !== "runtime_info",
-              );
-              text = needsInstructions
-                ? formatAcpPromptWithInstructionSections(messageText, instructionSections)
-                : messageText;
-              runtimeInstructionsToSend =
-                needsRuntimeInstructions &&
-                runtimeSection !== undefined &&
-                runtimeSection.content.trim().length > 0
-                  ? runtimeSection.content
-                  : undefined;
+          let runtimeInstructionsToSend = needsRuntimeInstructions
+            ? runtimeInstructions
+            : undefined;
+          const needsInstructions =
+            !isNativeSlashCommand && (!hasInstructions || compactionMarker !== undefined);
+          if (
+            flavor.transformAcpInstructions !== undefined &&
+            (needsInstructions || needsRuntimeInstructions)
+          ) {
+            const candidateSections = [
+              ...(needsInstructions ? buildAcpInstructionSections(instructionState) : []),
+              ...(needsRuntimeInstructions
+                ? [{ id: "runtime_info", content: runtimeInstructions }]
+                : []),
+            ];
+            const inheritedFromSessionId = inheritedNativeSessions.get(sessionId);
+            const transformedSections = yield* flavor.transformAcpInstructions({
+              sessionId,
+              ...(inheritedFromSessionId === undefined ? {} : { inheritedFromSessionId }),
+              interactionMode: instructionState.interactionMode,
+              hasT3Mcp: instructionState.hasT3Mcp,
+              hasDeviceTools: instructionState.hasDeviceTools,
+              ...(instructionState.subagent === true ? { subagent: true } : {}),
+              ...(instructionState.toolExposure === undefined
+                ? {}
+                : { toolExposure: instructionState.toolExposure }),
+              ...(compactionMarker !== undefined ? { afterCompaction: true } : {}),
+              sections: candidateSections,
+            });
+            const runtimeSection = transformedSections.find(
+              (section) => section.id === "runtime_info",
+            );
+            const instructionSections = transformedSections.filter(
+              (section) => section.id !== "runtime_info",
+            );
+            text = needsInstructions
+              ? formatAcpPromptWithInstructionSections(messageText, instructionSections)
+              : messageText;
+            runtimeInstructionsToSend =
+              needsRuntimeInstructions &&
+              runtimeSection !== undefined &&
+              runtimeSection.content.trim().length > 0
+                ? runtimeSection.content
+                : undefined;
           }
           const promptText = flavor.buildAttachmentPrompt ? trimMessageText(text) : text;
           const prompt: Array<EffectAcpSchema.ContentBlock> =

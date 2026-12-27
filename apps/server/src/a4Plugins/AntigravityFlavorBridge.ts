@@ -1,4 +1,4 @@
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { AcpAdapterFlavor } from "@t3tools/provider-acp/server/adapter";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -197,7 +197,10 @@ export function buildA4AntigravityFlavorHooks(input: {
                 baseSections: patchableInput,
                 manager,
               });
-              if (compiled !== undefined) {
+              if (
+                compiled !== undefined &&
+                workingSections.some((section) => section.id !== "runtime_info")
+              ) {
                 const catalogText =
                   discovery === "deferred-proxy" || discovery === "deferred"
                     ? renderDeferredToolCatalog(

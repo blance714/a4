@@ -6,17 +6,16 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import {
-  ANTIGRAVITY_DEFAULT_MODEL,
   CheckpointId,
   NodeId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderTurnId,
   RunAttemptId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -325,7 +324,7 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
             assert.isTrue(recoveryExit._tag === "Failure");
             assert.equal(runtimeInputs.length, spawnsBeforeRecoveryFailure);
 
-            // 2) provider_turn rollback with declined outcome -> falls back to immediate fresh session.
+            // 2) provider_turn rollback with declined outcome -> defers replacement until the next turn.
             rewindMode = "declined";
             const fallback = yield* session.rollbackThread({
               providerThread: resumed,
@@ -338,9 +337,10 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
               },
             });
             assert.equal(runtimeInputs.at(-1)?.resumeSessionId, undefined);
-            assert.notEqual(fallback.providerThread.nativeThreadRef?.nativeId, "fresh-session-1");
+            assert.isNull(fallback.providerThread.nativeThreadRef);
+            assert.equal(fallback.providerThread.status, "not_loaded");
 
-            // 3) targetTurn from an earlier native session -> skips rewindSession and creates fresh session.
+            // 3) targetTurn from an earlier native session -> skips rewindSession and defers replacement.
             rewindMode = "committed";
             const countBeforeCrossSession = rewindCalls.length;
             const crossSessionTurn = {
@@ -352,7 +352,7 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
               },
             };
             const crossSession = yield* session.rollbackThread({
-              providerThread: fallback.providerThread,
+              providerThread: resumed,
               providerThreadTurns: [crossSessionTurn, turn2],
               target: {
                 type: "provider_turn",
@@ -362,15 +362,13 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
               },
             });
             assert.equal(rewindCalls.length, countBeforeCrossSession);
-            assert.notEqual(
-              crossSession.providerThread.nativeThreadRef?.nativeId,
-              fallback.providerThread.nativeThreadRef?.nativeId,
-            );
+            assert.isNull(crossSession.providerThread.nativeThreadRef);
+            assert.equal(crossSession.providerThread.status, "not_loaded");
 
-            // 4) thread_start rollback -> skips rewindSession and creates fresh session.
+            // 4) thread_start rollback -> skips rewindSession and defers replacement.
             const countBeforeThreadStart = rewindCalls.length;
             const reset = yield* session.rollbackThread({
-              providerThread: crossSession.providerThread,
+              providerThread: resumed,
               providerThreadTurns: [turn1, turn2],
               target: {
                 type: "thread_start",
@@ -379,10 +377,8 @@ describe("ACP & Antigravity A4 plugin hooks", () => {
               },
             });
             assert.equal(rewindCalls.length, countBeforeThreadStart);
-            assert.notEqual(
-              reset.providerThread.nativeThreadRef?.nativeId,
-              crossSession.providerThread.nativeThreadRef?.nativeId,
-            );
+            assert.isNull(reset.providerThread.nativeThreadRef);
+            assert.equal(reset.providerThread.status, "not_loaded");
           }),
       );
     },

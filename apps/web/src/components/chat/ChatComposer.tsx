@@ -1749,7 +1749,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const addComposerImage = (image: ComposerImageAttachment, addition?: AttachmentAddition) => {
     prewarmSelectedProviderOnInput();
-    return addComposerDraftImages(attachmentDraftTarget, [image], addition ? { addition } : undefined);
+    return addComposerDraftImages(
+      attachmentDraftTarget,
+      [image],
+      addition ? { addition } : undefined,
+    );
   };
 
   const addComposerImagesToDraft = (
@@ -1757,7 +1761,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     addition?: AttachmentAddition,
   ) => {
     if (images.length > 0) prewarmSelectedProviderOnInput();
-    return addComposerDraftImages(attachmentDraftTarget, images, addition ? { addition } : undefined);
+    return addComposerDraftImages(
+      attachmentDraftTarget,
+      images,
+      addition ? { addition } : undefined,
+    );
   };
 
   const addComposerFilesToDraft = (

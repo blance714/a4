@@ -1,5 +1,5 @@
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/shell";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { mSource, msg, T, useGT, Var } from "gt-react";
 import { AlertTriangleIcon, CheckIcon, CopyIcon } from "lucide-react";
 import {

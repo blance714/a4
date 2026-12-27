@@ -576,7 +576,9 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       env: commandLookupEnv,
     });
     // A shell launch (a Windows .cmd) keeps its command line; its scope can only hold it once it runs.
-    const scopedSpawnCommand = spawnCommand.shell ? spawnCommand : { ...scopedLaunch, shell: false };
+    const scopedSpawnCommand = spawnCommand.shell
+      ? spawnCommand
+      : { ...scopedLaunch, shell: false };
     // Finalizers run in reverse order: reap detached work after terminating the agent.
     const scopeUnit = scopedLaunch.unit;
     const stopper = createScopeStopper(agentScope, scopeUnit);

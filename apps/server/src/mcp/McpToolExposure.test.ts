@@ -309,9 +309,13 @@ describe("McpToolExposure", () => {
             }),
         );
 
-        const proxySelected = yield* exposure.search("sess-1", "select:device_open,html_render", {
-          mode: "deferred-proxy",
-        });
+        const { tools: proxySelected } = yield* exposure.search(
+          "sess-1",
+          "select:device_open,html_render",
+          {
+            mode: "deferred-proxy",
+          },
+        );
         assert.deepEqual(
           proxySelected.map((t) => t.name),
           ["device_open", "html_render"],
@@ -319,9 +323,13 @@ describe("McpToolExposure", () => {
         assert.isDefined(proxySelected[0]?.inputSchema);
         assert.equal(listChangedCount, 0);
 
-        const deferredSelected = yield* exposure.search("sess-2", "select:preview_open", {
-          mode: "deferred",
-        });
+        const { tools: deferredSelected } = yield* exposure.search(
+          "sess-2",
+          "select:preview_open",
+          {
+            mode: "deferred",
+          },
+        );
         assert.deepEqual(deferredSelected, [
           { name: "preview_open", description: "Open a URL in the shared preview browser." },
         ]);
@@ -331,14 +339,14 @@ describe("McpToolExposure", () => {
         // Without plugin catalog patches, takeGuidance returns undefined (vanilla neutrality).
         assert.isUndefined(exposure.takeGuidance("sess-1", proxySelected));
 
-        const visualsByFamily = yield* exposure.search("sess-family", "visuals", {
+        const { tools: visualsByFamily } = yield* exposure.search("sess-family", "visuals", {
           mode: "deferred-proxy",
         });
         assert.include(
           visualsByFamily.map((t) => t.name),
           "html_render",
         );
-        const authByFamily = yield* exposure.search("sess-family", "auth_env", {
+        const { tools: authByFamily } = yield* exposure.search("sess-family", "auth_env", {
           mode: "deferred-proxy",
         });
         assert.include(

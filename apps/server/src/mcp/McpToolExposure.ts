@@ -442,7 +442,11 @@ export function searchTools(
         BM25_NAME_WEIGHT * scoreFieldBm25(nameStats, index, queryTerms, corpusSize) +
         BM25_DESC_WEIGHT * scoreFieldBm25(descStats, index, queryTerms, corpusSize) +
         BM25_SCHEMA_WEIGHT * scoreFieldBm25(schemaStats, index, queryTerms, corpusSize);
-      return { tool, score: exactBoost + familyBoost + bm25Score, prefixed: startsWithTerm(tool, rawWords) };
+      return {
+        tool,
+        score: exactBoost + familyBoost + bm25Score,
+        prefixed: startsWithTerm(tool, rawWords),
+      };
     })
     .filter((match) => match.score > 0)
     .toSorted((a, b) => b.score - a.score || Number(b.prefixed) - Number(a.prefixed))
@@ -665,10 +669,7 @@ export const make = (
     const chosen: Array<{ readonly key: string; readonly text: string }> = [];
     for (const item of candidates) {
       const nextText = [...chosen, item].map((entry) => entry.text).join("\n\n");
-      if (
-        options?.maxBytes !== undefined &&
-        utf8Bytes(nextText) - 2 > options.maxBytes
-      ) {
+      if (options?.maxBytes !== undefined && utf8Bytes(nextText) - 2 > options.maxBytes) {
         continue;
       }
       chosen.push(item);
@@ -698,12 +699,17 @@ export const make = (
           description: tool.description,
           inputSchema: tool.inputSchema,
         };
-        if (utf8Bytes(searchResult([...results, withSchema], matches.length)) <= MAX_PROXY_SCHEMA_BYTES) {
+        if (
+          utf8Bytes(searchResult([...results, withSchema], matches.length)) <=
+          MAX_PROXY_SCHEMA_BYTES
+        ) {
           results.push(withSchema);
           continue;
         }
         const compact: ListedTool = { name: tool.name, description: tool.description };
-        if (utf8Bytes(searchResult([...results, compact], matches.length)) <= MAX_PROXY_SCHEMA_BYTES) {
+        if (
+          utf8Bytes(searchResult([...results, compact], matches.length)) <= MAX_PROXY_SCHEMA_BYTES
+        ) {
           results.push(compact);
           continue;
         }

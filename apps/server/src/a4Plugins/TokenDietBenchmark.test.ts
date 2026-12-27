@@ -7,14 +7,9 @@ import * as NodeURL from "node:url";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import {
-  EnvironmentId,
-  type OrchestrationV2ProviderThread,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ProviderSessionId,
-  ThreadId,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type OrchestrationV2ProviderThread } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
   AcpProviderCapabilities,
@@ -927,12 +922,19 @@ describe("A4 Phase 3 Token Diet & BM25 Disclosure Benchmarks", () => {
                       messageText,
                     }),
                   );
+                  let persistedThread = providerThread;
                   const terminal = yield* session.events.pipe(
+                    Stream.tap((event) =>
+                      Effect.sync(() => {
+                        if (event.type === "provider_thread.updated")
+                          persistedThread = event.providerThread;
+                      }),
+                    ),
                     Stream.filter((event) => event.type === "turn.terminal"),
                     Stream.runHead,
                   );
                   assert.isTrue(Option.isSome(terminal));
-                  return providerThread;
+                  return persistedThread;
                 });
 
               // Turn 1: fresh session -> compacted instructions + frozen catalog injected.

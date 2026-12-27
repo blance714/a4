@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
-import * as Stream from "effect/Stream";
+import * as Deferred from "effect/Deferred";
 
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import { buildAcpWorkspacePoolKey, makeAcpSharedProcessPool } from "./AcpSharedProcess.ts";
@@ -113,6 +113,20 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AcpSharedProcess
         assert.equal(statsLive.activeLeases, 2);
         assert.equal(statsLive.routedSessions, 2);
 
+        const firstMessage = Effect.fnUntraced(function* (
+          runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+        ) {
+          const first = yield* Deferred.make<string>();
+          yield* runtime.handleSessionUpdate(({ update }) =>
+            update.sessionUpdate === "agent_message_chunk" && update.content.type === "text"
+              ? Deferred.succeed(first, update.content.text).pipe(Effect.asVoid)
+              : Effect.void,
+          );
+          return first;
+        });
+        const firstA = yield* firstMessage(runtimeA);
+        const firstB = yield* firstMessage(runtimeB);
+
         const [resA, resB] = yield* Effect.all(
           [
             runtimeA.prompt({ prompt: [{ type: "text", text: "ALPHA" }] }),
@@ -123,18 +137,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AcpSharedProcess
         assert.equal(resA.stopReason, "end_turn");
         assert.equal(resB.stopReason, "end_turn");
 
-        const readDelta = (runtime: AcpSessionRuntime.AcpSessionRuntime["Service"]) =>
-          runtime.getEvents().pipe(
-            Stream.filter(
-              (ev): ev is Extract<typeof ev, { readonly _tag: "ContentDelta" }> =>
-                ev._tag === "ContentDelta",
-            ),
-            Stream.take(1),
-            Stream.runCollect,
-            Effect.map((items) => items[0]?.text ?? ""),
-          );
-
-        const [deltaA, deltaB] = yield* Effect.all([readDelta(runtimeA), readDelta(runtimeB)]);
+        const [deltaA, deltaB] = yield* Effect.all([
+          Deferred.await(firstA),
+          Deferred.await(firstB),
+        ]);
         assert.equal(deltaA, `${startedA.sessionId}:ALPHA:init=1:auth=1`);
         assert.equal(deltaB, `${startedB.sessionId}:BETA:init=1:auth=1`);
 

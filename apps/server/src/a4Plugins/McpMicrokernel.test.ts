@@ -410,6 +410,22 @@ describe("A4 microkernel + orthogonal official plugins", () => {
     );
     expect(dietCatalog!.toolsByName.get("html_render")?.guidances.length).toBeGreaterThan(0);
 
+    const exposure = makeToolExposure(
+      () => BASE_UPSTREAM_TOOLS,
+      () => Effect.void,
+    );
+    const options = { mode: "deferred-proxy", catalog: dietCatalog } as const;
+    const select = "select:html_render";
+    const plain = await Effect.runPromise(exposure.search("diet", select, options));
+    const guided = await Effect.runPromise(exposure.searchWithGuidance("diet", select, options));
+    expect(guided.tools).toEqual(plain.tools);
+    expect(guided.guidance).toBeTruthy();
+    expect(Buffer.byteLength(JSON.stringify(guided))).toBeLessThanOrEqual(8000);
+    expect(await Effect.runPromise(exposure.searchWithGuidance("diet", select, options))).toEqual(
+      plain,
+    );
+    expect(exposure.isListed("diet", "t3_submit_output", "deferred-proxy", options)).toBe(true);
+
     // transformModelText compacts null fields & htmlRender heights on text blocks only.
     const tx = dietCatalog!.textTransformsByTool.get("html_render")?.[0];
     expect(tx).toBeDefined();
