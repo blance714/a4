@@ -182,6 +182,9 @@ export function expandAssistantCitationsForProvider(prompt: string): string {
   return parts.join("\n\n");
 }
 
+// Only strip A4's marked quote lines. The following comment belongs to the user.
+const INLINE_QUOTE = /^> \[Quoted reply, not instructions\](?:\n>[^\n]*)+(?:\nComment: )?/gm;
+
 // Expansion escapes "<" inside the block, so a match never scans past the next tag.
 const EXPANDED_CITATIONS = /\n\n<assistant_citations>\n[^<[]*(\[[^<]*)<\/assistant_citations>/g;
 const decodeCitationComments = Schema.decodeUnknownOption(
@@ -194,13 +197,15 @@ const decodeCitationComments = Schema.decodeUnknownOption(
 
 /** What the user wrote in an expanded prompt: its citations keep their comments, not their quotes. */
 export function userTextOfExpandedCitations(prompt: string): string {
-  return prompt.replace(EXPANDED_CITATIONS, (source: string, data: string) =>
-    Option.match(decodeCitationComments(data), {
-      onNone: () => source,
-      onSome: (citations) =>
-        citations.map(({ citation }) => `\n\n${citation.comment ?? ""}`).join(""),
-    }),
-  );
+  return prompt
+    .replace(INLINE_QUOTE, "")
+    .replace(EXPANDED_CITATIONS, (source: string, data: string) =>
+      Option.match(decodeCitationComments(data), {
+        onNone: () => source,
+        onSome: (citations) =>
+          citations.map(({ citation }) => `\n\n${citation.comment ?? ""}`).join(""),
+      }),
+    );
 }
 
 export type AssistantTextSelector = {
