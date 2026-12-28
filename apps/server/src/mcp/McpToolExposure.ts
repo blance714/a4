@@ -680,7 +680,7 @@ export const make = (
     }
     return chosen.map((entry) => entry.text).join("\n\n");
   };
-  const runSearch = Effect.fn("McpToolExposure.search")(function* (
+  const runSearch = Effect.fnUntraced(function* (
     includeGuidance: boolean,
     providerSessionId: string,
     query: string,
@@ -751,8 +751,12 @@ export const make = (
     };
   });
   return McpToolExposure.of({
-    search: (id, query, options) => runSearch(false, id, query, options),
-    searchWithGuidance: (id, query, options) => runSearch(true, id, query, options),
+    search: Effect.fn("McpToolExposure.search")((id, query, options) =>
+      runSearch(false, id, query, options),
+    ),
+    searchWithGuidance: Effect.fn("McpToolExposure.searchWithGuidance")((id, query, options) =>
+      runSearch(true, id, query, options),
+    ),
     takeGuidance,
     isListed: (providerSessionId, tool, mode = "deferred", options) => {
       const catalog = options?.catalog;

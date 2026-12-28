@@ -384,110 +384,116 @@ describe("A4 microkernel + orthogonal official plugins", () => {
     });
   });
 
-  it("runs a4-token-diet alone and composes orthogonally with a4-orchestration", async () => {
-    const dietOnly = await setupPluginDir([["a4-token-diet", TOKEN_DIET_SRC]]);
-    setA4McpPluginManagerOverride(dietOnly);
-    setA4BaseMcpToolsProvider(() => BASE_UPSTREAM_TOOLS);
+  it.effect("runs a4-token-diet alone and composes orthogonally with a4-orchestration", () =>
+    Effect.gen(function* () {
+      const dietOnly = yield* Effect.promise(() =>
+        setupPluginDir([["a4-token-diet", TOKEN_DIET_SRC]]),
+      );
+      setA4McpPluginManagerOverride(dietOnly);
+      setA4BaseMcpToolsProvider(() => BASE_UPSTREAM_TOOLS);
 
-    const dietCatalog = compileA4CatalogForSession({
-      baseTools: BASE_UPSTREAM_TOOLS,
-      context: {
-        role: "main",
-        driver: "codex",
-        discovery: "full",
-        platform: "darwin",
-        hasMcp: true,
-        hasBrowserTools: true,
-        hasDeviceTools: true,
-      },
-    });
-    expect(dietCatalog).toBeDefined();
-    // Diet alone never registers agent_run or hides delegate_task!
-    expect(dietCatalog!.pluginToolsByName.size).toBe(0);
-    expect(dietCatalog!.explain("delegate_task").visibility).toBe("default");
-    expect(dietCatalog!.toolsByName.get("html_render")?.description).toContain(
-      "Display an inline HTML visual/chart",
-    );
-    expect(dietCatalog!.toolsByName.get("html_render")?.guidances.length).toBeGreaterThan(0);
+      const dietCatalog = compileA4CatalogForSession({
+        baseTools: BASE_UPSTREAM_TOOLS,
+        context: {
+          role: "main",
+          driver: "codex",
+          discovery: "full",
+          platform: "darwin",
+          hasMcp: true,
+          hasBrowserTools: true,
+          hasDeviceTools: true,
+        },
+      });
+      expect(dietCatalog).toBeDefined();
+      // Diet alone never registers agent_run or hides delegate_task!
+      expect(dietCatalog!.pluginToolsByName.size).toBe(0);
+      expect(dietCatalog!.explain("delegate_task").visibility).toBe("default");
+      expect(dietCatalog!.toolsByName.get("html_render")?.description).toContain(
+        "Display an inline HTML visual/chart",
+      );
+      expect(dietCatalog!.toolsByName.get("html_render")?.guidances.length).toBeGreaterThan(0);
 
-    const exposure = makeToolExposure(
-      () => BASE_UPSTREAM_TOOLS,
-      () => Effect.void,
-    );
-    const options = { mode: "deferred-proxy", catalog: dietCatalog } as const;
-    const select = "select:html_render";
-    const plain = await Effect.runPromise(exposure.search("diet", select, options));
-    const guided = await Effect.runPromise(exposure.searchWithGuidance("diet", select, options));
-    expect(guided.tools).toEqual(plain.tools);
-    expect(guided.guidance).toBeTruthy();
-    expect(Buffer.byteLength(JSON.stringify(guided))).toBeLessThanOrEqual(8000);
-    expect(await Effect.runPromise(exposure.searchWithGuidance("diet", select, options))).toEqual(
-      plain,
-    );
-    expect(exposure.isListed("diet", "t3_submit_output", "deferred-proxy", options)).toBe(true);
+      const exposure = makeToolExposure(
+        () => BASE_UPSTREAM_TOOLS,
+        () => Effect.void,
+      );
+      const options = { mode: "deferred-proxy", catalog: dietCatalog } as const;
+      const select = "select:html_render";
+      const plain = yield* exposure.search("diet", select, options);
+      const guided = yield* exposure.searchWithGuidance("diet", select, options);
+      expect(guided.tools).toEqual(plain.tools);
+      expect(guided.guidance).toBeTruthy();
+      expect(Buffer.byteLength(JSON.stringify(guided))).toBeLessThanOrEqual(8000);
+      expect(yield* exposure.searchWithGuidance("diet", select, options)).toEqual(plain);
+      expect(exposure.isListed("diet", "t3_submit_output", "deferred-proxy", options)).toBe(true);
 
-    // transformModelText compacts null fields & htmlRender heights on text blocks only.
-    const tx = dietCatalog!.textTransformsByTool.get("html_render")?.[0];
-    expect(tx).toBeDefined();
-    const transformed = await dietOnly.runTransformModelText({
-      pluginId: tx!.pluginId,
-      handlerId: tx!.handlerId,
-      view: {
-        name: "html_render",
-        blocks: [
-          {
-            id: "0",
-            text: JSON.stringify({
-              rendered: true,
-              error: null,
-              heights: { desktop: 420, mobile: 580 },
-              nested: { ok: true, empty: null },
-            }),
+      // transformModelText compacts null fields & htmlRender heights on text blocks only.
+      const tx = dietCatalog!.textTransformsByTool.get("html_render")?.[0];
+      expect(tx).toBeDefined();
+      const transformed = yield* Effect.promise(() =>
+        dietOnly.runTransformModelText({
+          pluginId: tx!.pluginId,
+          handlerId: tx!.handlerId,
+          view: {
+            name: "html_render",
+            blocks: [
+              {
+                id: "0",
+                text: JSON.stringify({
+                  rendered: true,
+                  error: null,
+                  heights: { desktop: 420, mobile: 580 },
+                  nested: { ok: true, empty: null },
+                }),
+              },
+            ],
           },
+        }),
+      );
+      expect(JSON.parse(transformed[0]!.text)).toEqual({
+        rendered: true,
+        nested: { ok: true },
+      });
+
+      // Now test BOTH plugins loaded together!
+      const both = yield* Effect.promise(() =>
+        setupPluginDir([
+          ["a4-orchestration", ORCHESTRATION_SRC],
+          ["a4-token-diet", TOKEN_DIET_SRC],
+        ]),
+      );
+      setA4McpPluginManagerOverride(both);
+
+      const combined = compileA4HarnessInstructions({
+        context: {
+          role: "main",
+          driver: "antigravity",
+          discovery: "deferred-proxy",
+          platform: "darwin",
+          hasMcp: true,
+          hasBrowserTools: true,
+          hasDeviceTools: true,
+        },
+        baseSections: [
+          { id: "browser", content: "Long vanilla browser text" },
+          { id: "devices", content: "Long vanilla device text" },
+          { id: "orchestration", content: "Long vanilla orchestration text" },
+          { id: "deferred_proxy", content: "Vanilla deferred proxy text" },
+          { id: "acp_fallback", content: "Vanilla POSIX + Windows fallback text" },
         ],
-      },
-    });
-    expect(JSON.parse(transformed[0]!.text)).toEqual({
-      rendered: true,
-      nested: { ok: true },
-    });
-
-    // Now test BOTH plugins loaded together!
-    const both = await setupPluginDir([
-      ["a4-orchestration", ORCHESTRATION_SRC],
-      ["a4-token-diet", TOKEN_DIET_SRC],
-    ]);
-    setA4McpPluginManagerOverride(both);
-
-    const combined = compileA4HarnessInstructions({
-      context: {
-        role: "main",
-        driver: "antigravity",
-        discovery: "deferred-proxy",
-        platform: "darwin",
-        hasMcp: true,
-        hasBrowserTools: true,
-        hasDeviceTools: true,
-      },
-      baseSections: [
-        { id: "browser", content: "Long vanilla browser text" },
-        { id: "devices", content: "Long vanilla device text" },
-        { id: "orchestration", content: "Long vanilla orchestration text" },
-        { id: "deferred_proxy", content: "Vanilla deferred proxy text" },
-        { id: "acp_fallback", content: "Vanilla POSIX + Windows fallback text" },
-      ],
-      slots: {
-        catalog:
-          "<t3_deferred_tool_catalog>\nvisuals (2): html_preview, html_render\n</t3_deferred_tool_catalog>",
-      },
-    });
-    expect(combined).toBeDefined();
-    const byId = new Map(combined!.sections.map((s) => [s.id, s.content]));
-    expect(byId.get("orchestration")).toContain("agent_run");
-    expect(byId.get("browser")).toContain('tool_search("preview")');
-    expect(byId.get("devices")).toContain('tool_search("device")');
-    expect(byId.get("deferred_proxy")).toContain("agent_run");
-    expect(byId.get("deferred_proxy")).toContain("<t3_deferred_tool_catalog>");
-    expect(byId.get("acp_fallback")).not.toContain("PowerShell");
-  });
+        slots: {
+          catalog:
+            "<t3_deferred_tool_catalog>\nvisuals (2): html_preview, html_render\n</t3_deferred_tool_catalog>",
+        },
+      });
+      expect(combined).toBeDefined();
+      const byId = new Map(combined!.sections.map((s) => [s.id, s.content]));
+      expect(byId.get("orchestration")).toContain("agent_run");
+      expect(byId.get("browser")).toContain('tool_search("preview")');
+      expect(byId.get("devices")).toContain('tool_search("device")');
+      expect(byId.get("deferred_proxy")).toContain("agent_run");
+      expect(byId.get("deferred_proxy")).toContain("<t3_deferred_tool_catalog>");
+      expect(byId.get("acp_fallback")).not.toContain("PowerShell");
+    }),
+  );
 });
